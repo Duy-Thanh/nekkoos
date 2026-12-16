@@ -6,8 +6,7 @@
   =========================================================================
   MODULE: uapi - syscall wrappers for ARM64 user programs.
 
-  The x86 app_api reaches the kernel through a vDSO table patched in by the
-  PE loader. ARM64 programs are ELF and call `svc` directly through the
+  x86 app_api traps with INT 0x80; ARM64 programs call `svc` through the
   trampoline in crt0.S; the syscall numbers are the shared table
   (AGENTS.md section 4.1).
   =========================================================================

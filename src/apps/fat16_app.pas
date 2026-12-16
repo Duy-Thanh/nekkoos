@@ -304,22 +304,6 @@ var
   Access control
   --------------------------------------------------------------------- }
 
-{ Syscall 90 / 92 read the target thread id from the first argument, so
-  these go through the vDSO stub directly: the app_api convenience wrappers
-  are typed for the "no argument" self variants (syscall 89 / 93 take none)
-  and would drop the thread id we actually need. }
-function GetThreadUidOf(tid: Cardinal): Cardinal;
-type TFn = function(t: Cardinal): Cardinal; cdecl;
-begin
-  GetThreadUidOf := TFn(AppApi_Slot(APP_SLOT_GET_THREAD_UID))(tid);
-end;
-
-function GetThreadGidOf(tid: Cardinal): Cardinal;
-type TFn = function(t: Cardinal): Cardinal; cdecl;
-begin
-  GetThreadGidOf := TFn(AppApi_Slot(APP_SLOT_GET_THREAD_GID))(tid);
-end;
-
 function IsSecretName(formattedName: PByte): Boolean;
 var
   i: Integer;
@@ -2082,8 +2066,8 @@ begin
 
     client    := msg.Sender;
     msgType   := msg.MsgType;
-    callerUID := GetThreadUidOf(client);
-    callerGID := GetThreadGidOf(client);
+    callerUID := App_GetThreadUID(client);
+    callerGID := App_GetThreadGID(client);
 
     { ---------------------------------------------------------------
       READ (30)

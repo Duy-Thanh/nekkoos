@@ -40,7 +40,7 @@ src/
   arch/
     arch_interface.pas   # Pascal khai báo Arch_* primitives (implement trong Hardware.asm)
     hal/                 # interface HAL (arch-agnostic): interrupt, mmu, platform, timer
-    x86_64/              # gdt idt vmm apic ioapic pic pit smp vdso interrupt_handlers syscall_impl
+    x86_64/              # gdt idt vmm apic ioapic pic pit smp interrupt_handlers syscall_impl
                          #   hardware_checks + *_impl.pas (HAL x86_64) + Hardware.asm
   drivers/         # power.pas, pci.pas, input_drv.pas
   apps/            # app_api.pas + *_app.pas (Ring-3): shell, login, ata, fat16, mouse, acpi, top, dsrv, explorer, stress
@@ -137,7 +137,7 @@ Con trỏ hàm do firmware/asm cấp đọc ra rồi ép sang kiểu thủ tục
 | Thread.cs (Scheduler) | `kernel/pas/scheduler.pas` (state sở hữu bởi Pascal) |
 | SMP.cs | `arch/x86_64/smp.pas` |
 | HardwareChecks.cs | `arch/x86_64/hardware_checks.pas` |
-| GDT / IDT / PIC / PIT / APIC / IOAPIC / VMM / vDSO .cs | cùng tên `.pas` trong `arch/x86_64/` |
+| GDT / IDT / PIC / PIT / APIC / IOAPIC / VMM .cs | cùng tên `.pas` trong `arch/x86_64/` |
 | Terminal.cs | `terminal.pas` (vẽ) + `console.pas` (khoá màn hình, màu theo thread, shadow buffer) |
 | ATA.cs / FAT16.cs | `ata_kernel.pas` / `fat16_kernel.pas` |
 | Heap.cs / IPC.cs / PMM.cs | `heap.pas` / `ipc_kernel.pas` (+`ipc.pas`) / `pmm.pas` |
@@ -150,7 +150,7 @@ Con trỏ hàm do firmware/asm cấp đọc ra rồi ép sang kiểu thủ tục
 ### 3.1 Trình tự khởi động (`kernel_main.pas`; phần chung nằm ở `kernel_core.pas`: `Kernel_InitServices` + `Kernel_IdleLoop`, dùng cả cho ARM64)
 
 1. console + serial → 2. PMM (từ UEFI memory map) → VMM → heap → shadow buffer → FAT16 raw →
-3. GDT/TSS, IDT, remap PIC, tắt bus-master DMA PCI → 4. PIT, IPC, PRNG, vDSO, strands, **scheduler**, bật ngắt →
+3. GDT/TSS, IDT, remap PIC, tắt bus-master DMA PCI → 4. PIT, IPC, PRNG, strands, **scheduler**, bật ngắt →
 5. `HwChecks_CheckHardwareError` (cổng xác thực nền tảng qua fw_cfg) →
 6. spawn ACPI.EXE → chờ APIC/IOAPIC → IOAPIC + SMP → spawn ATA, FAT16, MOUSE → chờ 3 handshake IPC
 (có deadline `Pit_MsToTicks`, mouse được kill + respawn 1 lần) → spawn SYSLOGON.EXE → idle loop.
@@ -167,7 +167,7 @@ HAL là cầu nối giữa kernel Pascal (arch-agnostic) và hardware x86_64.
 
 **ARM64 / RISC-V (tương lai):** GIC + Generic Timer + ARMv8 MMU + PSCI / PLIC+CLINT + mtime + Sv39/48 + SBI.
 
-**Quy tắc:** code kernel generic KHÔNG `uses apic/gdt/idt/vmm/pic/pit/ioapic/smp/vdso/...`. Nó `uses arch_hal` và chỉ gọi `Hal_*`.
+**Quy tắc:** code kernel generic KHÔNG `uses apic/gdt/idt/vmm/pic/pit/ioapic/smp/...`. Nó `uses arch_hal` và chỉ gọi `Hal_*`.
 Mỗi kiến trúc cung cấp **một unit tên `arch_hal`** với cùng phần `interface` (`src/arch/<arch>/arch_hal.pas`); bản x86_64 chỉ chuyển tiếp
 sang các unit x86 sẵn có. Hợp đồng nằm ở phần interface của `src/arch/x86_64/arch_hal.pas` (đọc nó trước khi thêm kiến trúc):
 lõi (`Hal_CurrentCoreId`), address space dạng handle mờ (`Hal_CreateUserAddressSpace`, `Hal_MapPageIn`, `Hal_DestroyAddressSpace`),
@@ -206,55 +206,49 @@ Thêm kiến trúc: tạo `src/arch/<arch>/arch_interface_<arch>.pas` cùng API;
 
 ## 4. Syscall ABI
 
-### 4.1 Bảng syscall (vDSO table slots [0]-[36])
+### 4.1 Bảng syscall
 
-| Slot | Tên | Syscall ID | Ghi chú |
-|------|-----|-----------|---------|
-| [0] | Print | 1 | |
-| [1] | Exit | 0 | |
-| [2] | SendIPC | 5 | |
-| [3] | AllocMem | 6 | |
-| [4] | GrantPort | 7 | Privileged |
-| [5] | ReceiveIPC | 8 | |
-| [6] | GetSharedMem | 99 | |
-| [7] | GetChar | 4 | Keyboard read |
-| [8] | RunCmd | 88 | Internal shell |
-| [9] | GetThreadUID | 9 | |
-| [10] | SetUID | 91 | |
-| [11] | GetUID | 92 | |
-| [12] | Yield/YieldApp | 100 | |
-| [13] | WaitIPC | 93 | |
-| [14] | GetThreadGID | 94 | |
-| [15] | SetGID | 95 | |
-| [16] | GetProcessInfo | 10 | |
-| [17] | Clear | 3 | |
-| [18] | Sleep | 11 | |
-| [19] | GetUptime | 19 | |
-| [20] | GetRsdp | 20 | |
-| [21] | MapPhys | 12 | ⚠️ phải dùng break không return |
-| [22] | ReportHardware | 13 | |
-| [23] | GetPIDByName | 14 | |
-| [24] | ResetCursor | 399 | |
-| [25] | RequestFramebuffer | 50 | ⚠️ phải dùng break không return |
-| [26] | GetScreenInfo | 51 | |
-| [27] | CreateSharedBuffer | 101 | |
-| [28] | RedirectTerminal | 52 | |
-| [29] | InByte | 29 | |
-| [30] | OutByte | 30 | |
-| [31] | InWord | 31 | |
-| [32] | OutWord | 32 | |
-| [33] | OutDword | 33 | |
-| [34] | AcquireAtaHw | 60 | |
-| [35] | ReleaseAtaHw | 61 | |
-| [36] | SudoRun | 94 | |
-| [37] | FreeMem | 103 | Trả frame của chính tiến trình (VA không dùng lại) |
-| — | AllocDma | 102 | Root only; RAX/x0 = user VA, RBX/x1 = physical address (chưa có slot vDSO) |
+**ABI x86_64:** `int 0x80`; số ở RAX; đối số ở RCX, RDX, R8, R9; kết quả ở RAX, kết quả thứ hai (101, 102)
+ở RDX. Kernel giữ nguyên mọi thanh ghi còn lại. ARM64: `svc`, số ở x8, đối số ở x1..x4.
+Không có vDSO, không có địa chỉ kernel trong app. Cổng I/O là `in`/`out` trong ring 3 sau `App_GrantPort`.
 
-### 4.2 KASLR + vDSO
-
-- Kernel base random mỗi lần boot
-- Apps không được hard-code địa chỉ kernel
-- Apps dùng `table[slot]` để gọi syscall stub (bảng tại địa chỉ cố định trong vDSO page)
+| ID | Tên | Ghi chú |
+|----|-----|---------|
+| 0 | Exit |  |
+| 1 | Print |  |
+| 2 | DrawPixel |  |
+| 3 | Clear |  |
+| 4 | GetChar | đọc bàn phím, có thể chuyển thread |
+| 5 | SendIPC |  |
+| 6 | AllocMem |  |
+| 7 | GrantPort | root; theo thread |
+| 8 | ReceiveIPC |  |
+| 10 | GetProcessInfo | buffer 55 byte |
+| 11 | GetRsdp |  |
+| 12 | MapPhys | root |
+| 13 | ReportHardware | root |
+| 14 | GetPIDByName |  |
+| 50 | RequestFramebuffer |  |
+| 51 | GetScreenInfo |  |
+| 52 | RedirectTerminal | root |
+| 60 | AcquireAtaHw |  |
+| 61 | ReleaseAtaHw |  |
+| 88 | RunCmd | shell trong kernel |
+| 89 | GetUID |  |
+| 90 | GetThreadUID |  |
+| 91 | SetUID |  |
+| 92 | GetThreadGID |  |
+| 93 | SetGID |  |
+| 94 | SudoRun |  |
+| 96 | GetUptime | giây theo đồng hồ (`Hal_WallClockSeconds`) |
+| 97 | Sleep | ms |
+| 98 | Yield |  |
+| 99 | GetSharedMem |  |
+| 100 | WaitIPC |  |
+| 101 | CreateSharedBuffer | kết quả 2 = địa chỉ bên đích |
+| 102 | AllocDma | root; kết quả 2 = địa chỉ vật lý |
+| 103 | FreeMem |  |
+| 399 | ResetCursor |  |
 
 ### 4.3 Syscall dispatch flow
 
@@ -285,7 +279,7 @@ User app → INT/SYSCALL → IsrSyscall (NASM)
 2. **`compile_pascal.sh`** — compile mọi unit → `build/*.o`, rồi **strip relocation type-0** (§5.3)
 3. **NASM** — `Hardware.obj`, `boot_io.obj`, `smp.bin`
 4. **Link** (đều bằng `lld-link`): `Kernel.exe`, các `*.exe` Ring-3
-5. Kiểm tra chữ ký KASLR trong `Shell.exe`, sinh RSA key (`private.pem`, gitignored), **ký** `Kernel.exe` → `Kernel.exe.mui`
+5. Sinh RSA key (`private.pem`, gitignored), **ký** `Kernel.exe` → `Kernel.exe.mui`
 6. **Chèn public key vào `src/boot/boot.pas`** (marker `{ INJECT_PUBKEY }`, hex dạng `$XX`), `compile_boot.sh`, link bootloader
 7. `scripts/gen_auth.py` (PASSWD/SUDOERS) → tạo `hdd.img` FAT16 và `mcopy`
 
@@ -570,7 +564,7 @@ Một unit port/viết mới **chưa từng chạy** gần như chắc chắn c�
 1. Chọn ID chưa dùng (grep `case` trong syscall_dispatch.pas)
 2. Viết thân hàm Disp_* ở syscall_impl.pas (trả mã, KHÔNG phải RSP — §2.3)
 3. Thêm case vào syscall_dispatch.pas; chỉ Sched_SwitchTask/Disp_KeyboardRead được gán switchedRsp
-4. Nếu app cần gọi: thêm slot cuối bảng ở vdso.pas (chỉ append) + wrapper trong app_api.pas
+4. Nếu app cần gọi: thêm wrapper trong `app_api.pas` (cả bản ARM64)
 5. Ghi vào bảng §4.1
 ```
 
@@ -645,26 +639,10 @@ bflat đã bị loại bỏ hoàn toàn (§1). Các mục dưới đây mô tả
 
 **Công thức link app (xem `build.sh`):** `lld-link -subsystem:console -entry:AppMain -export:AppMain -out:APP.exe build/APP_app.o build/app_api.o ...`
 `-export:AppMain` là bắt buộc: `pe_loader.pas` tra tên `AppMain` trong PE **export directory**, không đọc `AddressOfEntryPoint`.
-KASLR của app: `app_api` khai báo một QWORD `0x1337BEEFCAFE8BAD` trong `.data`; `PELoader` quét byte-by-byte rồi patch bằng địa chỉ vDSO thật.
+### 12.1b Wrapper syscall
 
-### 12.1b ⚠️ ABI của vài syscall không theo tuần tự tham số thường
-
-`app_api.pas` đã vấp một lỗi kiểu này và đã sửa, nhưng còn dễ mắc:
-
-- **slot 27 `CreateSharedBuffer`**: kernel đọc `RCX=destPid`, `RDX=numPages`,
-  `R8=&outAddr`, và trả về **hai** giá trị — RAX là địa chỉ của caller, **RBX
-  là địa chỉ của tiến trình đích**. Wrapper phải load tay bằng inline asm;
-  gọi có kiểu thường sẽ bỏ mất RBX.
-- **slot 36 `SudoRun`**: `RCX=appName`, `RDX=password`, `R8=content`,
-  `R9=contentLen`.
-- **slot 9/14 `GetThreadUID`/`GetThreadGID`**: kernel đọc tid từ
-  `GetArg(ctx,0)` = **RCX**, tức tham số ĐẦU TIÊN. `API.cs` khai
-  `delegate* unmanaged<uint,uint>`. Wrapper cũ trong `app_api.pas` nhận
-  **không tham số** → hỏi credential của chính caller, mọi quyết định
-  access-control sẽ sụp.
-
-Khi thêm wrapper mới, **đọc `Syscall.cs` case tương ứng trước** để biết
-kernel thực sự đọc thanh ghi nào — đừng suy ra từ tên hàm. Xem §6.4.
+Trước khi thêm wrapper, **đọc case tương ứng trong `syscall_dispatch.pas`** để biết kernel đọc đối số nào;
+đừng suy từ tên hàm (§6.4).
 
 ### 12.4 ✅ ĐÃ SỬA: MOUSE gửi handshake sau `GrantPort` → mất IPC 44
 

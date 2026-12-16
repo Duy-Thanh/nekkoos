@@ -379,7 +379,7 @@ begin
     { 90: UID of a thread }
     90:
       begin
-        pidArg := Ctx_GetArg(ctx, 0);
+        pidArg := Ctx_GetArg(ctx, 1);
         if Cardinal(pidArg) < Cardinal(Sched_GetThreadCount) then
           Ctx_SetRet(ctx, Sched_GetThreadUID(Integer(Cardinal(pidArg))))
         else
@@ -387,12 +387,12 @@ begin
       end;
 
     { 91: set UID (traps untrusted callers) }
-    91: Ctx_SetRet(ctx, Disp_SetUID(id, Cardinal(Ctx_GetArg(ctx, 0))));
+    91: Ctx_SetRet(ctx, Disp_SetUID(id, Cardinal(Ctx_GetArg(ctx, 1))));
 
     { 92: GID of a thread }
     92:
       begin
-        pidArg := Ctx_GetArg(ctx, 0);
+        pidArg := Ctx_GetArg(ctx, 1);
         if Cardinal(pidArg) < Cardinal(Sched_GetThreadCount) then
           Ctx_SetRet(ctx, Sched_GetThreadGID(Integer(Cardinal(pidArg))))
         else
@@ -400,7 +400,7 @@ begin
       end;
 
     { 93: set GID }
-    93: Ctx_SetRet(ctx, Disp_SetGID(id, Cardinal(Ctx_GetArg(ctx, 0))));
+    93: Ctx_SetRet(ctx, Disp_SetGID(id, Cardinal(Ctx_GetArg(ctx, 1))));
 
     { 94: sudo }
     94: Sudo_Handle(id, ctx);
@@ -457,7 +457,7 @@ begin
       end;
 
     { 101: shared-memory pipeline to another process; the second result,
-      the address in the target's space, comes back in RBX. }
+      the address in the target's space, is the second result. }
     101:
       begin
         targetPid := Cardinal(Ctx_GetArg(ctx, 1));

@@ -71,9 +71,6 @@ procedure Hal_InitInterrupts;
 { Start the scheduler tick at roughly `hz`. Needs the scheduler. }
 procedure Hal_StartTimer(hz: Cardinal);
 
-{ Build the user-mode API page (x86: the vDSO). Needs the page allocator. }
-procedure Hal_InitUserApi;
-
 { Allow interrupts on this CPU. }
 procedure Hal_EnableInterrupts;
 
@@ -127,10 +124,6 @@ function Hal_CreateUserAddressSpace: QWord;
 { Release only the root structure of an address space nothing was mapped into
   yet (or whose pages the caller frees itself). For a load that failed half-way. }
 procedure Hal_DiscardAddressSpaceRoot(space: QWord);
-
-{ Physical address of the page of user-mode API stubs (the vDSO). Each process
-  gets a private copy of it mapped at a randomised address. }
-function Hal_UserApiPage: QWord;
 
 { Can this be a valid virtual address on this architecture? }
 function Hal_IsCanonical(addr: QWord): Boolean;
@@ -230,7 +223,7 @@ procedure Hal_ClearIoPorts(thread: Integer);
 
 implementation
 
-uses arch_interface, apic, gdt, idt, vmm, vdso, pic, pit, pci, ioapic, smp,
+uses arch_interface, apic, gdt, idt, vmm,  pic, pit, pci, ioapic, smp,
   platform_bootstrap, hardware_checks, pmm, libc, rtc, syscall_security;
 
 const
@@ -251,7 +244,6 @@ end;
 function Ctx_GetArg(ctx: PQWord; i: Integer): QWord;
 begin
   case i of
-    0: Ctx_GetArg := ctx[CTX_RBX];
     1: Ctx_GetArg := ctx[CTX_RCX];
     2: Ctx_GetArg := ctx[CTX_RDX];
     3: Ctx_GetArg := ctx[CTX_R8];
@@ -268,7 +260,7 @@ end;
 
 procedure Ctx_SetRet2(ctx: PQWord; v: QWord);
 begin
-  ctx[CTX_RBX] := v;
+  ctx[CTX_RDX] := v;
 end;
 
 function HAL_GetTickCount: QWord; cdecl; external name 'HAL_GetTickCount';
@@ -339,11 +331,6 @@ end;
 procedure Hal_StartTimer(hz: Cardinal);
 begin
   Platform_InitLegacyTimer(hz);
-end;
-
-procedure Hal_InitUserApi;
-begin
-  Vdso_Init;
 end;
 
 procedure Hal_EnableInterrupts;
@@ -459,11 +446,6 @@ end;
 procedure Hal_DiscardAddressSpaceRoot(space: QWord);
 begin
   Pmm_FreePage(Pointer(space));
-end;
-
-function Hal_UserApiPage: QWord;
-begin
-  Hal_UserApiPage := Vdso_GetPhysPage;
 end;
 
 function Hal_InterruptsEnabled: Boolean;

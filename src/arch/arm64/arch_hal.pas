@@ -70,9 +70,6 @@ procedure Hal_InitInterrupts;
 { Start the scheduler tick at roughly `hz`. Needs the scheduler. }
 procedure Hal_StartTimer(hz: Cardinal);
 
-{ Build the user-mode API page (x86: the vDSO). Needs the page allocator. }
-procedure Hal_InitUserApi;
-
 { Allow interrupts on this CPU. }
 procedure Hal_EnableInterrupts;
 
@@ -126,10 +123,6 @@ function Hal_CreateUserAddressSpace: QWord;
 { Release only the root structure of an address space nothing was mapped into
   yet (or whose pages the caller frees itself). For a load that failed half-way. }
 procedure Hal_DiscardAddressSpaceRoot(space: QWord);
-
-{ Physical address of the page of user-mode API stubs (the vDSO). Each process
-  gets a private copy of it mapped at a randomised address. }
-function Hal_UserApiPage: QWord;
 
 { Can this be a valid virtual address on this architecture? }
 function Hal_IsCanonical(addr: QWord): Boolean;
@@ -474,12 +467,6 @@ begin
   while True do Arch_Halt;
 end;
 
-procedure Hal_InitUserApi;
-begin
-  { No user mode yet, so no user API page to build. Hal_UserApiPage stops the
-    machine if anything asks for one before EL0 support exists. }
-end;
-
 procedure Hal_EnableInterrupts;
 begin
   Arch_EnableInterrupts;
@@ -633,12 +620,6 @@ begin
   l0 := PQWord(space);
   if (l0[0] and PTE_VALID) <> 0 then Pmm_FreePage(Pointer(l0[0] and ADDR_MASK));
   Pmm_FreePage(l0);
-end;
-
-function Hal_UserApiPage: QWord;
-begin
-  Unimplemented('Hal_UserApiPage');
-  Hal_UserApiPage := 0;
 end;
 
 function Hal_IsCanonical(addr: QWord): Boolean;

@@ -15,7 +15,7 @@
   The kernel's own raw ATA driver runs on the other cores (SMP). Two
   entities driving 0x1F0-0x1F7 concurrently corrupt each other's command
   protocol. Every raw IN/OUT below is therefore bracketed by
-  App_AcquireAtaHw / App_ReleaseAtaHw (vDSO slots 34/35). Note the lock is
+  App_AcquireAtaHw / App_ReleaseAtaHw (syscalls 60/61). Note the lock is
   held across SyscallYield inside the busy-wait loops: the lock is a
   hardware lock, not a thread lock, and releasing it mid-transaction would
   hand a half-issued command to the kernel.
@@ -144,17 +144,6 @@ function IsPortGranted(port: Word): Boolean;
 begin
   if (port >= $1F0) and (port <= $1F7) then IsPortGranted := True
   else IsPortGranted := port = ATA_PORT_CONTROL;
-end;
-
-{ After AppApi_Init every slot must resolve to a non-nil stub address. }
-function IsAPIInitialized: Boolean;
-begin
-  IsAPIInitialized :=
-    (AppApi_Slot(APP_SLOT_GET_SHARED_MEM) <> nil) and
-    (AppApi_Slot(APP_SLOT_SEND_IPC)      <> nil) and
-    (AppApi_Slot(APP_SLOT_RECEIVE_IPC)   <> nil) and
-    (AppApi_Slot(APP_SLOT_PRINT)         <> nil) and
-    (AppApi_Slot(APP_SLOT_EXIT)          <> nil);
 end;
 
 { Block until the drive drops BSY. Bounded: a wedged controller must cost
@@ -329,13 +318,6 @@ var
   isError: Boolean;
 begin
   AppApi_Init;
-
-  if not IsAPIInitialized then
-  begin
-    App_Print(W('[!] FATAL: API not initialized in ATA Driver!'#13#10));
-    App_Exit;
-    Exit;
-  end;
 
   { Ask for the ports before the first IN: there is no other way to reach them. }
   for p := $1F0 to $1F7 do App_GrantPort(p);

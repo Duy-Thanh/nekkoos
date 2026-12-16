@@ -18,7 +18,7 @@ rm -f build/*.ppu
 mod_src() {
     case "$1" in
         arch_interface) echo "src/arch/$1.pas" ;;
-        gdt|idt|vmm|rtc|apic|ioapic|pit|pic|vdso|smp|platform_bootstrap)
+        gdt|idt|vmm|rtc|apic|ioapic|pit|pic|smp|platform_bootstrap)
             echo "src/arch/x86_64/$1.pas" ;;
         power|input_drv|pci) echo "src/drivers/$1.pas" ;;
         app_api|mouse_app|shell_app|login_app|ata_app|fat16_app|acpi_app|top_app|dsrv_app|explorer_app|stress_app|memtest_app|isotest_app)
@@ -28,7 +28,7 @@ mod_src() {
 }
 
 PASCAL_MODULES=(libc kstring kstate prng kerncrypto pmm heap fat16_kernel strandscheduler ipc terminal arch_interface fat16 fpc_runtime pe_loader elf_loader program_loader syscall_security memmap_scan scheduler_dispatch acpi_parse passwd_parser internal_shell spinlock sudo_dispatch syscall_core syscall_dispatch kernel_main kernel_core scheduler ipc_kernel ata_kernel power console input_drv pci io serial)
-ARCH_X86_64_MODULES=(interrupt_impl rtc timer_impl platform_impl gdt idt vdso vmm pic pit apic ioapic platform_bootstrap interrupt_handlers smp syscall_impl hardware_checks arch_hal)
+ARCH_X86_64_MODULES=(interrupt_impl rtc timer_impl platform_impl gdt idt vmm pic pit apic ioapic platform_bootstrap interrupt_handlers smp syscall_impl hardware_checks arch_hal)
 APP_MODULES=(app_api mouse_app shell_app login_app ata_app fat16_app top_app dsrv_app explorer_app stress_app acpi_app memtest_app isotest_app)
 
 for mod in "${PASCAL_MODULES[@]}"; do

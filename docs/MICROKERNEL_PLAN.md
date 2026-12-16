@@ -1,8 +1,8 @@
 # Kế hoạch đại tu: microkernel thật và bỏ PE
 
-Trạng thái: **G0 và G1 đã xong** (2026-12-16, x86_64; ARM64 chưa build lại). G2 trở đi chưa làm.
+Trạng thái: **G0, G1, G2 đã xong** (2026-12-16, x86_64; ARM64 chưa build lại). G3 trở đi chưa làm.
 Cả ba quyết định ở §5 đã được chấp thuận: ELF, capability, ARM64 được phép lệch.
-§1 mô tả hiện trạng **trước** G0/G1.
+§1 mô tả hiện trạng **trước** G0/G1/G2.
 
 ## 1. Hiện trạng
 

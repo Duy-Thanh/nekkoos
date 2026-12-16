@@ -63,7 +63,6 @@ procedure Kernel_InitServices;
 begin
   IpcK_Init(8192);
   PRNG_Init(Hal_Ticks);
-  Hal_InitUserApi;
 
   Strand_Init;
   Strand_Create(Pointer(@StrandTask2));

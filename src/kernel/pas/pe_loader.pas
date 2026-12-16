@@ -40,10 +40,6 @@ function PELoader_ApplyRelocations_Pas(appBasePhys: Pointer; sizeOfImage: UInt32
   Returns: 1 = found (addressOfEntryPoint set), 0 = not found }
 function PELoader_FindAppMainExport_Pas(appBasePhys: Pointer; sizeOfImage: UInt32; exportRVA: UInt32; exportSize: UInt32; out addressOfEntryPoint: UInt32): Byte; cdecl; public name 'PELoader_FindAppMainExport_Pas';
 
-{ [KASLR] Brute-force scans appBasePhys for KASLR_MAGIC_SIGNATURE (0x1337BEEFCAFE8BAD)
-  and injects vdsoVirt in-place. Returns: 1 = injected, 0 = not found }
-function PELoader_FindKaslrMagic_Pas(appBasePhys: Pointer; sizeToScan: UInt64; vdsoVirt: UInt64): Byte; cdecl; public name 'PELoader_FindKaslrMagic_Pas';
-
 { Load a PE image and start it as a user process. Takes ownership of rawFile
   (always freed). Returns the new thread id, or -1 when nothing was started. }
 function PELoader_LoadAndRun(rawFile: PByte; runInBackground, isJailed, forceRoot: Boolean;
@@ -51,7 +47,7 @@ function PELoader_LoadAndRun(rawFile: PByte; runInBackground, isJailed, forceRoo
 
 implementation
 
-uses fpc_runtime, libc, kstring, console, pmm, heap, arch_hal, prng, scheduler;
+uses fpc_runtime, libc, kstring, console, pmm, heap, arch_hal, scheduler;
 
 { ========================================================================
   [VALIDATE] — validates PE header and extracts key fields
@@ -328,32 +324,6 @@ begin
 end;
 
 { ========================================================================
-  [KASLR] — brute-force scan for KASLR magic signature
-  ======================================================================== }
-function PELoader_FindKaslrMagic_Pas(appBasePhys: Pointer; sizeToScan: UInt64; vdsoVirt: UInt64): Byte; cdecl;
-const
-  KASLR_MAGIC_SIGNATURE = UInt64($1337BEEFCAFE8BAD);
-var
-  i: UInt64;
-  maybeMagic: UInt64;
-begin
-  PELoader_FindKaslrMagic_Pas := 0;
-  if (appBasePhys = nil) or (sizeToScan < 8) then
-    Exit;
-
-  for i := 0 to sizeToScan - 8 do
-  begin
-    maybeMagic := PUInt64(UInt64(appBasePhys) + i)^;
-    if maybeMagic = KASLR_MAGIC_SIGNATURE then
-    begin
-      PUInt64(UInt64(appBasePhys) + i)^ := vdsoVirt;
-      PELoader_FindKaslrMagic_Pas := 1;
-      Exit;
-    end;
-  end;
-end;
-
-{ ========================================================================
   [LOAD AND RUN] — orchestration (ported from PELoader.cs LoadAndRun)
   ======================================================================== }
 
@@ -415,11 +385,10 @@ var
   e_lfanew: Integer;
   ntHeader: PByte;
   appPml4: QWord;
-  pages, physBase, originalImageBase, vdsoVirt, localVdso, sizeToScan, virtualEntry: QWord;
+  pages, physBase, originalImageBase, virtualEntry: QWord;
   delta: Int64;
   appBasePhys: PByte;
   i: QWord;
-  kaslrBase: QWord;
   tid: Integer;
 begin
   PELoader_LoadAndRun := -1;
@@ -495,24 +464,6 @@ begin
     end;
 
     PELoader_ApplyRelocations_Pas(appBasePhys, sizeOfImage, relocRVA, relocSize, delta);
-  end;
-
-  { Per-process vDSO at a randomised address (KASLR for userland). }
-  kaslrBase := PRNG_Next_Range($5000, $7FFF);
-  vdsoVirt := kaslrBase shl 32;
-
-  localVdso := QWord(Pmm_AllocatePage);
-  MemCopy(Pointer(localVdso), Pointer(Hal_UserApiPage), 4096);
-  Hal_MapPageIn(localVdso, vdsoVirt, HAL_MAP_USER_RX, appPml4);
-
-  { Patch the app's KASLR magic with the real vDSO address. The scan is
-    byte-by-byte because the compiler's padding and alignment are unknown. }
-  sizeToScan := pages * 4096;
-  if PELoader_FindKaslrMagic_Pas(appBasePhys, sizeToScan, vdsoVirt) = 0 then
-  begin
-    Con_SetColor($00FF00FF);
-    Con_Print(W('   [?] Warning: Legacy App detected (No KASLR Magic Signature).'#13#10));
-    Con_SetColor($00FFFFFF);
   end;
 
   for i := 0 to pages - 1 do

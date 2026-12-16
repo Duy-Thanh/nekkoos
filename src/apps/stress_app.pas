@@ -194,28 +194,6 @@ begin
 end;
 
 { ------------------------------------------------------------------ }
-{ Slot wrappers that app_api cannot express                             }
-{ ------------------------------------------------------------------ }
-
-{ app_api's App_GetThreadUID takes no parameter, but the delegate it was
-  ported from is `delegate* unmanaged<uint, uint>` - the thread id goes in
-  RCX (Syscall.cs ArchCtx.GetArg(ctx, 1)). Binding the slot directly keeps
-  the id. }
-function GetThreadUIDOf(tid: Cardinal): Cardinal;
-type
-  TFn = function(t: Cardinal): Cardinal; cdecl;
-begin
-  GetThreadUIDOf := TFn(AppApi_Slot(APP_SLOT_GET_THREAD_UID))(tid);
-end;
-
-function GetThreadGIDOf(tid: Cardinal): Cardinal;
-type
-  TFn = function(t: Cardinal): Cardinal; cdecl;
-begin
-  GetThreadGIDOf := TFn(AppApi_Slot(APP_SLOT_GET_THREAD_GID))(tid);
-end;
-
-{ ------------------------------------------------------------------ }
 { Text frame                                                          }
 { ------------------------------------------------------------------ }
 
@@ -445,8 +423,8 @@ begin
           jump around it. }
         if (Rand and 31) = 0 then
         begin
-          GetThreadUIDOf(pid);
-          GetThreadGIDOf(pid);
+          App_GetThreadUID(pid);
+          App_GetThreadGID(pid);
         end;
       end;
     end;
@@ -508,8 +486,6 @@ end;
 
 { ---- stage 5: hand the kernel pointers it must reject ---- }
 procedure InvalidSyscallStage;
-type
-  TInfoFn = function(t: Cardinal; buf: Pointer): LongInt; cdecl;
 var
   nilPtr: Pointer;
 begin
@@ -517,9 +493,9 @@ begin
   begin
     nilPtr := nil;
     App_ReceiveIPC(nilPtr);
-    { Through the slot, so the kernel really receives a nil buffer: the
-      App_GetProcessInfo wrapper substitutes its own buffer for nil. }
-    TInfoFn(AppApi_Slot(APP_SLOT_GET_PROCESS_INFO))(0, nil);
+    { Raw, so the kernel really receives a nil buffer: App_GetProcessInfo
+      substitutes its own buffer for nil. }
+    App_GetProcessInfoRaw(0, nil);
     PokeSlot := 0;
   end;
 end;
