@@ -367,6 +367,35 @@ begin
   Con_Print(W(msg));
 end;
 
+{ Protection of image page `page`, from the section that covers it: writable
+  sections are RW and not executable, code is read + execute, everything else
+  (headers, constants, gaps) is read-only. }
+function PagePerms(ntHeader: PByte; numSections, optHeaderSize: Word; page: QWord): QWord;
+var
+  sec: PByte;
+  i: Integer;
+  vSize, rawSize, vAddr, flags: UInt32;
+  start: QWord;
+begin
+  PagePerms := HAL_MAP_USER_RO;
+  sec := ntHeader + NT_OPT_HEADER_OFFSET + optHeaderSize;
+  start := page * 4096;
+  for i := 0 to Integer(numSections) - 1 do
+  begin
+    vSize := PCardinal(sec + 8)^;
+    vAddr := PCardinal(sec + 12)^;
+    rawSize := PCardinal(sec + 16)^;
+    flags := PCardinal(sec + 36)^;
+    if rawSize > vSize then vSize := rawSize;
+    if (start + 4096 > vAddr) and (start < QWord(vAddr) + vSize) then
+    begin
+      if (flags and $80000000) <> 0 then Exit(HAL_MAP_USER_RW);
+      if (flags and $20000000) <> 0 then PagePerms := HAL_MAP_USER_RX;
+    end;
+    Inc(sec, SIZEOF_SECTION_HEADER);
+  end;
+end;
+
 { Give back every page of a half-built image and its PML4, plus the raw file. }
 procedure Abort(physBase, pages: QWord; appPml4: QWord; rawFile: PByte);
 var
@@ -474,7 +503,7 @@ begin
 
   localVdso := QWord(Pmm_AllocatePage);
   MemCopy(Pointer(localVdso), Pointer(Hal_UserApiPage), 4096);
-  Hal_MapPageIn(localVdso, vdsoVirt, HAL_MAP_USER_RW, appPml4);
+  Hal_MapPageIn(localVdso, vdsoVirt, HAL_MAP_USER_RX, appPml4);
 
   { Patch the app's KASLR magic with the real vDSO address. The scan is
     byte-by-byte because the compiler's padding and alignment are unknown. }
@@ -487,7 +516,8 @@ begin
   end;
 
   for i := 0 to pages - 1 do
-    Hal_MapPageIn(physBase + i * 4096, APP_VIRTUAL_BASE + i * 4096, HAL_MAP_USER_RW, appPml4);
+    Hal_MapPageIn(physBase + i * 4096, APP_VIRTUAL_BASE + i * 4096,
+      PagePerms(ntHeader, numSections, optHeaderSize, i), appPml4);
 
   addressOfEntry := 0;
   exportRVA := PCardinal(ntHeader + 136)^;

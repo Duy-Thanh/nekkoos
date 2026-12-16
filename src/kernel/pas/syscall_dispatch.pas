@@ -257,7 +257,7 @@ begin
     { 8: non-blocking receive into a user Message }
     8:
       begin
-        if (Ctx_GetArg(ctx, 1) = 0) or (not UserPtrOk(Ctx_GetArg(ctx, 1))) then
+        if (Ctx_GetArg(ctx, 1) = 0) or (not IsUserRange(Ctx_GetArg(ctx, 1), 24, True)) then
           Ctx_SetRet(ctx, 0)
         else
         begin
@@ -281,7 +281,7 @@ begin
       begin
         targetId := Cardinal(Ctx_GetArg(ctx, 1));
         outPtr := Ctx_GetArg(ctx, 2);
-        if (not UserPtrOk(outPtr)) or (targetId >= Cardinal(Sched_GetThreadCount)) then
+        if (not IsUserRange(outPtr, 55, True)) or (targetId >= Cardinal(Sched_GetThreadCount)) then
           Ctx_SetRet(ctx, 0)
         else
         begin
@@ -320,7 +320,8 @@ begin
     { 14: PID by name }
     14:
       begin
-        if not UserPtrOk(Ctx_GetArg(ctx, 1)) then
+        { Names are at most 16 bytes; 64 characters is generous. }
+        if not IsUserString(Ctx_GetArg(ctx, 1), 64) then
           Ctx_SetRet(ctx, QWord(-1))
         else
         begin

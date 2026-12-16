@@ -69,6 +69,7 @@ var
   off, vaddr, filesz, memsz, va, pageVa, pageEnd, copyFrom, n, total: QWord;
   space: QWord;
   frame: PByte;
+  perms: QWord;
   pagesUsed: Cardinal;
   lo, hi: QWord;
 
@@ -122,12 +123,21 @@ begin
     total := (pageEnd - pageVa) div PAGE;
     if pagesUsed + total > MAX_PAGES then begin Abort; Exit; end;
 
+    { p_flags: 1 = execute, 2 = write. }
+    perms := HAL_MAP_USER_RO;
+    if (Rd32(ph + 4) and 2) <> 0 then perms := HAL_MAP_USER_RW;
+    if (Rd32(ph + 4) and 1) <> 0 then
+    begin
+      if (Rd32(ph + 4) and 2) <> 0 then perms := HAL_MAP_USER_RWX
+      else perms := HAL_MAP_USER_RX;
+    end;
+
     va := pageVa;
     while va < pageEnd do
     begin
       frame := PByte(Pmm_AllocatePage);       { zero-filled }
       if frame = nil then begin Abort; Exit; end;
-      Hal_MapPageIn(QWord(frame), va, HAL_MAP_USER_RW, space);
+      Hal_MapPageIn(QWord(frame), va, perms, space);
       Inc(pagesUsed);
 
       { Bytes of this segment's file data that fall inside this page. }

@@ -24,6 +24,11 @@ interface
 
 { Does the running thread own this user address? }
 function IsValidUserPtr(ptr: QWord): Boolean;
+{ May the running thread read (or write) all of [ptr, ptr+len)? }
+function IsUserRange(ptr, len: QWord; write: Boolean): Boolean;
+{ Is ptr a NUL-terminated UTF-16 string, readable to its end and shorter than
+  maxChars? }
+function IsUserString(ptr: QWord; maxChars: Integer): Boolean;
 { Syscall 12: map `numPages` (arg 2) of physical memory starting at arg 1 into
   the caller, for driver daemons (MMIO, firmware tables). Root only; anyone
   else is marked phantom-dead. Returns via ctx the user address of arg 1, or 0.
@@ -75,6 +80,32 @@ begin
   tid := Sched_GetCurrentThreadId;
   if (tid < 0) or (tid >= Sched_GetThreadCount) then Exit;
   IsValidUserPtr := Hal_IsUserPageMapped(Sched_GetThreadAddrSpaceRaw(tid), ptr);
+end;
+
+function IsUserRange(ptr, len: QWord; write: Boolean): Boolean;
+var
+  tid: Integer;
+begin
+  IsUserRange := False;
+  tid := Sched_GetCurrentThreadId;
+  if (tid < 0) or (tid >= Sched_GetThreadCount) then Exit;
+  IsUserRange := Hal_IsUserRangeOk(Sched_GetThreadAddrSpaceRaw(tid), ptr, len, write);
+end;
+
+function IsUserString(ptr: QWord; maxChars: Integer): Boolean;
+var
+  i: Integer;
+  at: QWord;
+begin
+  IsUserString := False;
+  if (ptr and 1) <> 0 then Exit;
+  for i := 0 to maxChars - 1 do
+  begin
+    at := ptr + QWord(i) * 2;
+    if (i = 0) or ((at and (PAGE - 1)) = 0) then
+      if not IsUserRange(at, 2, False) then Exit;
+    if PWord(at)^ = 0 then Exit(True);
+  end;
 end;
 
 { True when `threadId` may draw/clear: the foreground task, or nobody is. }
@@ -239,8 +270,11 @@ begin
   left := MAX_PRINT;
   sinceCheck := 0;
 
-  while (str^ <> 0) and (left > 0) do
+  while left > 0 do
   begin
+    { Entering a new page: check it before reading from it. }
+    if ((QWord(str) and (PAGE - 1)) = 0) and (not IsValidUserPtr(QWord(str))) then Break;
+    if str^ = 0 then Break;
     if sinceCheck >= CHECK_INTERVAL then
     begin
       if not IsValidUserPtr(QWord(str)) then Break;

@@ -33,10 +33,14 @@ const
   { Mapping permission sets for Hal_MapPageIn. The numeric values are the
     architecture's own page-table bits; generic code only uses the names. }
   HAL_MAP_KERNEL_RW = QWord($03);   { present + writable, supervisor only }
-  HAL_MAP_USER_RW   = QWord($07);   { present + writable + user }
-  HAL_MAP_USER_RO   = QWord($05);   { present + user, read-only }
-  HAL_MAP_USER_GUARD = QWord($04);  { user, NOT present: a guard page }
-  HAL_MAP_USER_DEVICE = QWord($07);  { device registers: same bits as user RW here }
+  { User data is never executable: bit 63 is NX. Code is RX, never writable. }
+  HAL_MAP_USER_RW   = QWord($8000000000000007);   { present + writable + user, NX }
+  HAL_MAP_USER_RO   = QWord($8000000000000005);   { present + user, read-only, NX }
+  HAL_MAP_USER_RX   = QWord($05);   { present + user, read-only, executable }
+  { For an image segment that asks for write and execute: W^X wins. }
+  HAL_MAP_USER_RWX  = QWord($05);
+  HAL_MAP_USER_GUARD = QWord($04);  { NOT present: a guard page }
+  HAL_MAP_USER_DEVICE = QWord($8000000000000007);  { device registers: as user RW }
   HAL_PAGE_SIZE     = 4096;
 
 { ── Syscall register frame ────────────────────────────────────────────────── }
@@ -175,6 +179,10 @@ function Hal_InterruptsEnabled: Boolean;
   pointers handed to the kernel by user programs. }
 function Hal_IsUserPageMapped(space, virt: QWord): Boolean;
 
+{ May user mode access every byte of [virt, virt+len) in `space`, for writing
+  if `write`? The kernel must ask this before touching a user buffer. }
+function Hal_IsUserRangeOk(space, virt, len: QWord; write: Boolean): Boolean;
+
 { Name of this architecture as `uname` prints it (UTF-16, static). }
 function Hal_ArchName: PWord;
 
@@ -211,6 +219,14 @@ function Hal_BootKernelStackTop: QWord;
 { Make `core` enter the kernel on `stackTop` the next time it leaves user mode
   (x86: the TSS ring-0 stack pointer). No-op for an unknown core. }
 procedure Hal_SetKernelStack(core: Cardinal; stackTop: QWord);
+
+{ ── Per-thread I/O ports ──────────────────────────────────────────────────── }
+{ Allow `thread`, running on the calling core, to use an I/O port. }
+function Hal_GrantIoPort(thread: Integer; port: Word): Boolean;
+{ Called on every context switch: `core` now runs `thread`. }
+procedure Hal_LoadIoPorts(core: Cardinal; thread: Integer);
+{ A thread slot is being created or has died: forget its ports. }
+procedure Hal_ClearIoPorts(thread: Integer);
 
 implementation
 
@@ -392,7 +408,10 @@ end;
 
 procedure Hal_MapPageIn(phys, virt, perms: QWord; space: QWord);
 begin
-  Vmm_MapPageIn(phys, virt, perms, Pointer(space));
+  { The walker always sets Present, so a guard page is made by leaving the
+    address unmapped, not by mapping it "not present". }
+  if (perms and 1) = 0 then Vmm_UnmapPageIn(virt, Pointer(space))
+  else Vmm_MapPageIn(phys, virt, perms, Pointer(space));
 end;
 
 function Hal_UnmapPage(space, virt: QWord): QWord;
@@ -487,9 +506,9 @@ var
   rflags: QWord;
   i: Integer;
 begin
+  { IF set, IOPL 0 for everyone: ports are granted one by one through the
+    TSS bitmap (Hal_GrantIoPort). `privileged` grants nothing here. }
   rflags := $202;
-  { IOPL=3 lets a root daemon reach IN/OUT through the vDSO without an IOPB. }
-  if privileged then rflags := $3202;
   p := PQWord(kernelStackTop);
   Push(p, 0);
   Push(p, $1B);
@@ -505,6 +524,23 @@ function Hal_IsUserPageMapped(space, virt: QWord): Boolean;
 begin
   Hal_IsUserPageMapped := (virt <= QWord($00007FFFFFFFFFFF)) and
     (IsValidUserPtr_Pas(0, virt, space, Pmm_GetTotalPages) <> 0);
+end;
+
+function Hal_IsUserRangeOk(space, virt, len: QWord; write: Boolean): Boolean;
+var
+  page, last: QWord;
+begin
+  Hal_IsUserRangeOk := False;
+  if (len = 0) or (virt + len < virt) or (virt + len - 1 > QWord($00007FFFFFFFFFFF)) then Exit;
+  if (space = 0) or (space >= Pmm_GetTotalPages * HAL_PAGE_SIZE) then Exit;
+  page := virt and not QWord(HAL_PAGE_SIZE - 1);
+  last := (virt + len - 1) and not QWord(HAL_PAGE_SIZE - 1);
+  while page <= last do
+  begin
+    if not IsUserPageAccess(page, space, Pmm_GetTotalPages, write) then Exit;
+    Inc(page, HAL_PAGE_SIZE);
+  end;
+  Hal_IsUserRangeOk := True;
 end;
 
 const
@@ -548,6 +584,21 @@ end;
 function Hal_BootKernelStackTop: QWord;
 begin
   Hal_BootKernelStackTop := Gdt_GetTssRsp0;
+end;
+
+function Hal_GrantIoPort(thread: Integer; port: Word): Boolean;
+begin
+  Hal_GrantIoPort := Gdt_GrantPort(thread, Hal_CurrentCoreId, port);
+end;
+
+procedure Hal_LoadIoPorts(core: Cardinal; thread: Integer);
+begin
+  Gdt_LoadThreadPorts(core, thread);
+end;
+
+procedure Hal_ClearIoPorts(thread: Integer);
+begin
+  Gdt_ClearThreadPorts(thread);
 end;
 
 procedure Hal_SetKernelStack(core: Cardinal; stackTop: QWord);

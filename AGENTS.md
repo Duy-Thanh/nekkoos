@@ -85,6 +85,14 @@ Trong `src/kernel/pas/syscall_dispatch.pas`:
   (syscall 4, 97, 98, 100, và nhánh jailed-phantom).
 - Case mới: kiểm tra từng nhánh — đây đã gây auto-reboot 2 lần (`f2d002f`).
 
+### 2.3b Quy tắc cô lập (đừng làm hỏng lại)
+
+- Con trỏ từ user: kiểm **cả vùng** bằng `IsUserRange(ptr, len, ghi?)` hoặc `IsUserString` (`syscall_core`),
+  không chỉ địa chỉ đầu.
+- Dữ liệu user là NX (`HAL_MAP_USER_RW`), code là `HAL_MAP_USER_RX`. NX chỉ đặt ở entry lá, không ở bảng trung gian.
+- Cổng I/O cấp theo thread; không tiến trình nào có IOPL=3. App phải `App_GrantPort` **trước** lệnh IN/OUT đầu tiên.
+- Guard page = không map. Test: `test/automation/isolation_test.py`.
+
 ### 2.4 FPC / Pascal constraints
 
 **KHÔNG dùng:**

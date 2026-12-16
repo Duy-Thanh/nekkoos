@@ -51,7 +51,12 @@ function Gdt_GetCoreCount: Cardinal;
 procedure Gdt_SetCoreCount(c: Cardinal);
 
 procedure Gdt_Init;
-procedure Gdt_GrantPortAccess(port: Word);
+{ I/O port permissions belong to a thread, not to the machine: each core's
+  TSS bitmap holds only the ports of the thread it is running. `core` is the
+  calling core. }
+function  Gdt_GrantPort(thread: Integer; core: Cardinal; port: Word): Boolean;
+procedure Gdt_LoadThreadPorts(core: Cardinal; thread: Integer);
+procedure Gdt_ClearThreadPorts(thread: Integer);
 
 implementation
 
@@ -194,53 +199,72 @@ begin
   entry^.Access     := access;
 end;
 
-{ GrantRing3Port: clear the IOPB bit for `port` on the BSP TSS and on every
-  registered AP TSS, so all cores get the permission at the same time.
-  Fences matter here: the bitmap lives in RAM that other cores read. }
-procedure Gdt_GrantPortAccess(port: Word);
+const
+  PORT_THREADS = 256;    { = SCHED_MAX_THREADS }
+  PORT_CORES   = 256;
+  PORTS_PER_THREAD = 32; { the hungriest daemon (ACPI) needs about 15 }
+
 var
-  byteIndex: Cardinal;
-  bitIndex: Cardinal;
-  mask: Byte;
-  i: Cardinal;
-  apTss: PTssEntry;
+  { What each thread was granted, and what each core's bitmap has open now. }
+  ThreadPorts: array[0..PORT_THREADS - 1, 0..PORTS_PER_THREAD - 1] of Word;
+  ThreadPortCount: array[0..PORT_THREADS - 1] of Byte;
+  CorePorts: array[0..PORT_CORES - 1, 0..PORTS_PER_THREAD - 1] of Word;
+  CorePortCount: array[0..PORT_CORES - 1] of Byte;
+
+function CoreTss(core: Cardinal): PTssEntry;
 begin
-  if port > $FFFF then
+  if core = 0 then CoreTss := Gdt_Tss
+  else if core < PORT_CORES then CoreTss := PTssEntry(Gdt_CoreTss[core])
+  else CoreTss := nil;
+end;
+
+{ A clear bit allows the port. }
+procedure SetPortBit(tss: PTssEntry; port: Word; allow: Boolean);
+begin
+  if allow then
+    tss^.Iopb[port shr 3] := tss^.Iopb[port shr 3] and Byte(not (1 shl (port and 7)))
+  else
+    tss^.Iopb[port shr 3] := tss^.Iopb[port shr 3] or Byte(1 shl (port and 7));
+end;
+
+procedure Gdt_LoadThreadPorts(core: Cardinal; thread: Integer);
+var
+  tss: PTssEntry;
+  i: Integer;
+begin
+  tss := CoreTss(core);
+  if tss = nil then Exit;
+  for i := 0 to Integer(CorePortCount[core]) - 1 do
+    SetPortBit(tss, CorePorts[core, i], False);
+  CorePortCount[core] := 0;
+  if (thread < 0) or (thread >= PORT_THREADS) then Exit;
+  for i := 0 to Integer(ThreadPortCount[thread]) - 1 do
   begin
-    Gdt_Fatal('[!] FATAL: Invalid port number!'#13#10);
-    Exit;
+    CorePorts[core, i] := ThreadPorts[thread, i];
+    SetPortBit(tss, CorePorts[core, i], True);
   end;
+  CorePortCount[core] := ThreadPortCount[thread];
+end;
 
-  byteIndex := port div 8;
-  bitIndex  := port mod 8;
+function Gdt_GrantPort(thread: Integer; core: Cardinal; port: Word): Boolean;
+var
+  i: Integer;
+begin
+  Gdt_GrantPort := False;
+  if (thread < 0) or (thread >= PORT_THREADS) then Exit;
+  for i := 0 to Integer(ThreadPortCount[thread]) - 1 do
+    if ThreadPorts[thread, i] = port then Exit(True);
+  if ThreadPortCount[thread] >= PORTS_PER_THREAD then Exit;
+  ThreadPorts[thread, ThreadPortCount[thread]] := port;
+  Inc(ThreadPortCount[thread]);
+  { The caller is running on `core`: open it now, not at the next switch. }
+  Gdt_LoadThreadPorts(core, thread);
+  Gdt_GrantPort := True;
+end;
 
-  if byteIndex >= IOPB_SIZE then
-  begin
-    Gdt_Fatal('[!] FATAL: Port access out of IOPB range!'#13#10);
-    Exit;
-  end;
-
-  mask := Byte(not (1 shl bitIndex));
-
-  { Tell the compiler this sequence mutates memory, then publish. }
-  Arch_CompilerFence;
-
-  if Gdt_Tss <> nil then
-    Gdt_Tss^.Iopb[byteIndex] := Gdt_Tss^.Iopb[byteIndex] and mask;
-
-  for i := 1 to Gdt_CoreCnt - 1 do
-  begin
-    if Gdt_CoreTss[i] <> nil then
-    begin
-      apTss := PTssEntry(Gdt_CoreTss[i]);
-      Arch_CompilerFence;
-      apTss^.Iopb[byteIndex] := apTss^.Iopb[byteIndex] and mask;
-    end;
-  end;
-
-  { MFENCE: flush every core's store buffer so the app cannot issue IN/OUT
-    before the bitmap is globally visible. }
-  Arch_FullFence;
+procedure Gdt_ClearThreadPorts(thread: Integer);
+begin
+  if (thread >= 0) and (thread < PORT_THREADS) then ThreadPortCount[thread] := 0;
 end;
 
 procedure Gdt_Init;
@@ -361,13 +385,6 @@ end;
 procedure Gdt_Init_Pas; cdecl; public name 'Gdt_Init_Pas';
 begin
   Gdt_Init;
-end;
-
-procedure Gdt_GrantPortAccess_Pas(port: Word; coreCount: Cardinal); cdecl; public name 'Gdt_GrantPortAccess_Pas';
-begin
-  { APIC.CoreCount is still owned by C#; it is handed over on each call. }
-  Gdt_SetCoreCount(coreCount);
-  Gdt_GrantPortAccess(port);
 end;
 
 function Gdt_GetTss_Pas: Pointer; cdecl; public name 'Gdt_GetTss_Pas';

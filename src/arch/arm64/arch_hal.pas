@@ -36,6 +36,10 @@ const
   HAL_MAP_USER_RO   = QWord(3);     { user read-only }
   HAL_MAP_USER_GUARD = QWord(4);    { user, NOT present: a guard page }
   HAL_MAP_USER_DEVICE = QWord(5);  { user read/write device memory (MMIO), never executable }
+  { ARM64 user RW pages are still executable at EL0 (the images are one RWX
+    segment), so these two are the same mapping there for now. }
+  HAL_MAP_USER_RX   = QWord(2);
+  HAL_MAP_USER_RWX  = QWord(2);
   HAL_PAGE_SIZE     = 4096;
 
 { ── Syscall register frame ────────────────────────────────────────────────── }
@@ -174,6 +178,10 @@ function Hal_InterruptsEnabled: Boolean;
   pointers handed to the kernel by user programs. }
 function Hal_IsUserPageMapped(space, virt: QWord): Boolean;
 
+{ May user mode access every byte of [virt, virt+len)? (ARM64 does not check
+  writability yet.) }
+function Hal_IsUserRangeOk(space, virt, len: QWord; write: Boolean): Boolean;
+
 { Name of this architecture as `uname` prints it (UTF-16, static). }
 function Hal_ArchName: PWord;
 
@@ -228,6 +236,11 @@ const
 { Next byte the UART received, if any. Called from the UART interrupt. }
 function Arm64_UartReadByte(out b: Byte): Boolean;
 procedure Arm64_UartClearInterrupt;
+
+{ No port I/O on ARM64. }
+function Hal_GrantIoPort(thread: Integer; port: Word): Boolean;
+procedure Hal_LoadIoPorts(core: Cardinal; thread: Integer);
+procedure Hal_ClearIoPorts(thread: Integer);
 
 implementation
 
@@ -834,6 +847,22 @@ begin
   Hal_IsUserPageMapped := ((e and 3) = 3) and ((e and PTE_AP_EL0) <> 0);
 end;
 
+function Hal_IsUserRangeOk(space, virt, len: QWord; write: Boolean): Boolean;
+var
+  page, last: QWord;
+begin
+  Hal_IsUserRangeOk := False;
+  if (len = 0) or (virt + len < virt) then Exit;
+  page := virt and not QWord(HAL_PAGE_SIZE - 1);
+  last := (virt + len - 1) and not QWord(HAL_PAGE_SIZE - 1);
+  while page <= last do
+  begin
+    if not Hal_IsUserPageMapped(space, page) then Exit;
+    Inc(page, HAL_PAGE_SIZE);
+  end;
+  Hal_IsUserRangeOk := True;
+end;
+
 const
   ArchNameStr: array[0..7] of Word = (Ord('a'), Ord('a'), Ord('r'), Ord('c'), Ord('h'), Ord('6'), Ord('4'), 0);
 
@@ -882,6 +911,19 @@ procedure Hal_SetKernelStack(core: Cardinal; stackTop: QWord);
 begin
   { Nothing to do: on ARM64 an exception from EL0 simply continues on SP_EL1,
     which is wherever the frame pop left it (the thread's kernel stack top). }
+end;
+
+function Hal_GrantIoPort(thread: Integer; port: Word): Boolean;
+begin
+  Hal_GrantIoPort := False;
+end;
+
+procedure Hal_LoadIoPorts(core: Cardinal; thread: Integer);
+begin
+end;
+
+procedure Hal_ClearIoPorts(thread: Integer);
+begin
 end;
 
 end.

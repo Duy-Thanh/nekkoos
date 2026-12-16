@@ -337,15 +337,16 @@ begin
     Exit;
   end;
 
+  { Ask for the ports before the first IN: there is no other way to reach them. }
+  for p := $1F0 to $1F7 do App_GrantPort(p);
+  App_GrantPort(ATA_PORT_CONTROL);
+
   if not IsATAControllerSupported then
   begin
     App_Print(W('[!] FATAL: ATA controller not supported!'#13#10));
     App_Exit;
     Exit;
   end;
-
-  for p := $1F0 to $1F7 do App_GrantPort(p);
-  App_GrantPort(ATA_PORT_CONTROL);
 
   { Learn the real capacity before serving the first request - afterwards
     the alternative is reading past the end of the image. }

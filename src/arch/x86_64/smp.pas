@@ -303,7 +303,7 @@ begin
   payload := Fat16K_ReadFile(W('SMP.BIN'), @smpBinSize, -1);
   if (payload = nil) or (smpBinSize = 0) then Exit;
 
-  Vmm_MapPage(TRAMPOLINE_BASE, TRAMPOLINE_BASE, $07);
+  Vmm_MapPage(TRAMPOLINE_BASE, TRAMPOLINE_BASE, $03);
   trampoline := PByte(TRAMPOLINE_BASE);
   for i := 0 to smpBinSize - 1 do trampoline[i] := payload[i];
 

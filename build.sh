@@ -139,6 +139,7 @@ link_app top.exe       build/top_app.o       build/app_api.o build/libc.o
 link_app dsrv.exe      build/dsrv_app.o      build/app_api.o build/libc.o
 link_app explorer.exe  build/explorer_app.o  build/app_api.o build/libc.o
 link_app memtest.exe   build/memtest_app.o   build/app_api.o build/kstring.o
+link_app isotest.exe   build/isotest_app.o   build/app_api.o build/kstring.o
 link_app stresstest.exe build/stress_app.o  build/app_api.o build/libc.o
 link_app acpi.exe       build/acpi_app.o      build/app_api.o build/kstring.o build/acpi_parse.o build/fpc_runtime.o
 
@@ -250,6 +251,7 @@ mcopy -i hdd.img top.exe ::/
 mcopy -i hdd.img stresstest.exe ::/
 mcopy -i hdd.img Mouse.exe ::/
 mcopy -i hdd.img memtest.exe ::/
+mcopy -i hdd.img isotest.exe ::/
 mcopy -i hdd.img explorer.exe ::/
 mcopy -i hdd.img smp.bin ::/
 

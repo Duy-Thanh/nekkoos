@@ -62,12 +62,6 @@ begin
   Con_Print(W(msg));
 end;
 
-function ValidUser(id: Integer; ptr: QWord): Boolean;
-begin
-  ValidUser := (ptr <> 0) and
-    Hal_IsUserPageMapped(Sched_GetThreadAddrSpaceRaw(id), ptr);
-end;
-
 { Wide-character copies of the verb prefixes, built once per call. }
 function IsVerb(cmd: PWord; const verb: AnsiString): Boolean;
 begin
@@ -271,7 +265,7 @@ var
 begin
   Sudo_Handle := 0;
 
-  if (not ValidUser(id, Ctx_GetArg(ctx, 1))) or (not ValidUser(id, Ctx_GetArg(ctx, 2))) then
+  if (not IsUserString(Ctx_GetArg(ctx, 1), 256)) or (not IsUserString(Ctx_GetArg(ctx, 2), 256)) then
   begin
     Ctx_SetRet(ctx, 0);
     Exit;
@@ -281,8 +275,8 @@ begin
   inputPass := PWord(Ctx_GetArg(ctx, 2));
 
   writeContent := nil;
-  if ValidUser(id, Ctx_GetArg(ctx, 3)) then writeContent := PByte(Ctx_GetArg(ctx, 3));
   writeLen := Cardinal(Ctx_GetArg(ctx, 4));
+  if IsUserRange(Ctx_GetArg(ctx, 3), writeLen, False) then writeContent := PByte(Ctx_GetArg(ctx, 3));
 
   callerUid := Sched_GetThreadUID(id);
   Arch_EnableInterrupts;
