@@ -395,7 +395,7 @@ type
   TTssEntry = packed record ... end;
 ```
 
-Xem `src/arch/x86_64/gdt.pas`, `idt.pas`, `context.pas` làm mẫu chuẩn.
+Xem `src/arch/x86_64/gdt.pas`, `idt.pas` làm mẫu chuẩn.
 
 ### 6.3b ❌ RTTI do `unit` khác export record ở interface
 
