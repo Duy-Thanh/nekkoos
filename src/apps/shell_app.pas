@@ -221,6 +221,32 @@ begin
   ShellPrint(@buf[0]);
 end;
 
+{ `date`: the clock server prints it. }
+procedure DoDateCmd;
+var
+  pid: LongInt;
+  r: QWord;
+begin
+  pid := App_GetPIDByName(W('CLOCK.EXE'));
+  if pid < 0 then
+    ShellPrint(W('[!] Clock server is not running.'#10))
+  else if App_Call(QWord(pid), $B301, 0, @r) = 0 then
+    ShellPrint(W('[!] Clock server did not answer.'#10));
+end;
+
+{ `pci`: the PCI server lists the bus; we wait until it has finished. }
+procedure DoPciCmd;
+var
+  pid: LongInt;
+  r: QWord;
+begin
+  pid := App_GetPIDByName(W('PCI.EXE'));
+  if pid < 0 then
+    ShellPrint(W('[!] PCI server is not running.'#10))
+  else if App_Call(QWord(pid), $B001, 0, @r) = 0 then
+    ShellPrint(W('[!] PCI server did not answer.'#10));
+end;
+
 procedure ClearBuffer(ptr: PByte; sizeBytes: Cardinal); inline;
 begin
   MemSet(ptr, 0, sizeBytes);
@@ -974,10 +1000,10 @@ begin
       end
 
       else if StrEq(SharedCmdBuffer, W('pci')) then
-        App_SysInfo(2)
+        DoPciCmd
 
       else if StrEq(SharedCmdBuffer, W('date')) then
-        App_SysInfo(3)
+        DoDateCmd
 
       else if StrEq(SharedCmdBuffer, W('logout')) then
         App_Logout

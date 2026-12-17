@@ -65,18 +65,15 @@ const
   { IPC types. 44 is the boot handshake; 2 is a raw packet relayed upward;
     3 is what the display server expects to receive. }
   IPC_MOUSE_READY  = 44;
-  IPC_RAW_PACKET   = 2;
+  IRQ_SENDER_MOUSE = $FFFF000C;
+  IPC_RAW_BYTE     = 4;    { one byte from port 0x60, forwarded by the kernel's IRQ 12 handler }
   IPC_DWM_MOUSE    = 3;
-
-  { How long to keep looking for the display server before giving up and
-    simply dropping packets. }
-  DSRV_LOOKUP_MS    = 1000;
-  DSRV_LOOKUP_STEP  = 5;
 
   DSERV_NAME = 'DSRV.EXE';
 
 var
   dwmId: LongInt = -1;
+  dwmSerial: QWord = 0;    { the display server that id was looked up for }
 
 function WaitWrite: Boolean; inline;
 var
@@ -131,27 +128,48 @@ begin
   end;
 end;
 
-{ Look for the display server, but not forever. A missing DSRV.EXE must
-  degrade to "no forwarding", not to a hang. }
-function FindDisplayServer: LongInt;
+{ Look the display server up by name; -1 when it is not running. It may be
+  started at any time, so the relay loop asks again whenever it has none. }
+function LookupDisplayServer: LongInt;
 var
-  waited: Integer;
   nameBuf: array[0..15] of Word;
   i: Integer;
-  s: AnsiString;
 begin
   for i := 1 to Length(DSERV_NAME) do
     nameBuf[i - 1] := Word(Byte(DSERV_NAME[i]));
   nameBuf[Length(DSERV_NAME)] := 0;
+  LookupDisplayServer := App_GetPIDByName(@nameBuf[0]);
+end;
 
-  waited := 0;
-  FindDisplayServer := -1;
-  while waited < DSRV_LOOKUP_MS do
+var
+  PacketCycle: Integer = 0;
+  PacketByte0, PacketByte1: Byte;
+
+{ Assemble the 3-byte PS/2 packets. When one is complete, returns True and
+  pkt = byte2 << 16 | byte1 << 8 | byte0. }
+function FeedByte(data: Byte; out pkt: QWord): Boolean;
+begin
+  FeedByte := False;
+  pkt := 0;
+  if PacketCycle = 0 then
   begin
-    FindDisplayServer := App_GetPIDByName(@nameBuf[0]);
-    if FindDisplayServer <> -1 then Exit;
-    App_Sleep(DSRV_LOOKUP_STEP);
-    Inc(waited, DSRV_LOOKUP_STEP);
+    { Bit 3 is always set in a first byte; anything else is out of sync. }
+    if (data and $08) <> 0 then
+    begin
+      PacketByte0 := data;
+      PacketCycle := 1;
+    end;
+  end
+  else if PacketCycle = 1 then
+  begin
+    PacketByte1 := data;
+    PacketCycle := 2;
+  end
+  else
+  begin
+    pkt := (QWord(data) shl 16) or (QWord(PacketByte1) shl 8) or QWord(PacketByte0);
+    PacketCycle := 0;
+    FeedByte := True;
   end;
 end;
 
@@ -212,16 +230,19 @@ begin
     WriteMouse(PS2_AUX_ENABLE_REPORTING);
   end;
 
-  dwmId := FindDisplayServer;
+  dwmId := LookupDisplayServer;
+  if dwmId <> -1 then dwmSerial := App_ThreadSerial(Cardinal(dwmId));
 
   { Relay packets. }
   while True do
   begin
     if App_ReceiveIPC(@msg[0]) = 1 then
     begin
-      if App_MsgType(@msg[0]) = IPC_RAW_PACKET then
+      { Only the interrupt handler's sender id: no program can forge it. }
+      if (App_MsgType(@msg[0]) = IPC_RAW_BYTE) and
+         (App_MsgSender(@msg[0]) = IRQ_SENDER_MOUSE) and
+         FeedByte(Byte(App_MsgPayload(@msg[0])), payload) then
       begin
-        payload := App_MsgPayload(@msg[0]);
         p0 := Word(payload and $FF);
         p1 := Word((payload shr 8) and $FF);
         p2 := Word((payload shr 16) and $FF);
@@ -240,6 +261,14 @@ begin
         payload := (QWord(clicks) shl 32) or
                    (QWord(Word(dx)) shl 16) or QWord(Word(dy));
 
+        { A display server started after us, or restarted, is found here. }
+        if (dwmId <> -1) and (App_ThreadSerial(Cardinal(dwmId)) <> dwmSerial) then
+          dwmId := -1;
+        if dwmId = -1 then
+        begin
+          dwmId := LookupDisplayServer;
+          if dwmId <> -1 then dwmSerial := App_ThreadSerial(Cardinal(dwmId));
+        end;
         if dwmId <> -1 then App_SendIPC(Cardinal(dwmId), IPC_DWM_MOUSE, payload);
       end;
       { Other types (stray IPC, shutdown notices) are ignored on purpose:

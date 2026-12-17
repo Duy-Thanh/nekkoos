@@ -37,6 +37,8 @@ const
 
   CAP_AUTHORITY    = QWord($0800);   { raise another thread to root (auth server only) }
 
+  CAP_KILL         = QWord($1000);   { terminate another thread (power server only) }
+
   { Deliberately NOT part of CAPS_ALL: only the auth server is spawned with it. }
   CAPS_ALL         = QWord($07FF);
   { Passed where a mask is expected: "give the child its parent's rights". }

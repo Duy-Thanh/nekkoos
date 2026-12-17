@@ -34,7 +34,7 @@ interface
 implementation
 
 uses arch_interface, io, kstring, terminal, console, serial, vmm, apic, pic,
-  scheduler, ipc_kernel, input_drv, power;
+  scheduler, ipc_kernel, input_drv, kstate, power;
 
 { Register frame pushed by the ISR stubs, as byte offsets from the saved RSP.
   The layout is the one ContextLayout.cs described: 15 GPRs, an error code
@@ -371,9 +371,10 @@ var
 begin
   scanCode := Io_In8($60);
 
-  { Receiver 0 is a broadcast: syscall 4 (GetChar) scans the whole mailbox,
-    while a window-manager style reader asking for its own PID ignores it. }
-  IpcK_SendFromInterrupt(1, 33, 0, scanCode);
+  { The scancode is read here (the controller keeps its IRQ asserted until
+    it is) and handed to the keyboard server, which does the translation. }
+  if kstate_KbdDaemonId <> 0 then
+    IpcK_SendFromInterrupt(1, IRQ_SENDER_KEYBOARD, kstate_KbdDaemonId, scanCode);
 
   if Apic_IsAwake then Apic_SendEOI
   else Pic_SendEOI;
@@ -382,7 +383,6 @@ end;
 function MouseHandler(currentRsp: QWord): QWord; cdecl; public name 'MouseHandler';
 var
   status, data: Byte;
-  payload: QWord;
 begin
   while True do
   begin
@@ -392,12 +392,10 @@ begin
 
     data := Io_In8($60);
 
+    { The daemon assembles the packets; the mailbox send is safe from an ISR
+      and cannot kill the stack. }
     if Mouse_GetUseDaemon and (Mouse_GetDaemonId <> 0) then
-    begin
-      if Mouse_FeedByte(data, payload) then
-        { The mailbox send is safe from an ISR and cannot kill the stack. }
-        IpcK_SendFromInterrupt(2, 44, Mouse_GetDaemonId, payload);
-    end;
+      IpcK_SendFromInterrupt(4, IRQ_SENDER_MOUSE, Mouse_GetDaemonId, data);
   end;
 
   if Apic_IsAwake then Apic_SendEOI

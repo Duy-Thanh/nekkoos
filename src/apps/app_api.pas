@@ -66,6 +66,8 @@ procedure App_Power(op: Cardinal);
 procedure App_Logout;
 function  App_GetThreadUID(targetTid: Cardinal): Cardinal;
 procedure App_SetUID(uid: Cardinal);
+{ The foreground thread, or all ones. Slot 116. }
+function  App_GetForeground: QWord;
 function  App_GetUID: Cardinal;
 { Unique per process; 0 when the thread slot holds none. A slot id alone can
   be reused by a later process. Slot 114. }
@@ -112,6 +114,8 @@ function  App_Call(target, msgType, payload: QWord; reply: PQWord): QWord;
 { Answer the thread `client` that called us; the kernel refuses anyone else. }
 function  App_Reply(client, value: QWord): QWord;
 { Auth server only (CAP_AUTHORITY): raise thread `target` to root. Slot 112. }
+{ Terminate another thread (needs CAP_KILL). Slot 115. }
+function  App_Terminate(tid: QWord): QWord;
 function  App_Elevate(target: QWord): QWord;
 { Give the rights back after an elevation: (uid, gid, caps). Slot 113. }
 function  App_Unelevate(uid, gid, caps: QWord): QWord;
@@ -123,6 +127,7 @@ function  App_InByte(port: Word): Word;
 procedure App_OutByte(port: Word; value: Word);
 function  App_InWord(port: Word): Word;
 procedure App_OutWord(port: Word; value: Word);
+function  App_InDword(port: Word): Cardinal;
 procedure App_OutDword(port: Word; value: Cardinal);
 
 { Field accessors for the private records. A pointer of nil yields a zero /
@@ -295,8 +300,30 @@ begin App_ReceiveIPC := LongInt(Sys(8, QWord(msg), 0, 0, 0)); end;
 function App_GetSharedMem: QWord;
 begin App_GetSharedMem := Sys(99, 0, 0, 0, 0); end;
 
+var
+  KbdPid: LongInt = -1;
+
+const
+  KbdName: array[0..7] of Word = (Ord('K'), Ord('B'), Ord('D'), Ord('.'), Ord('E'), Ord('X'), Ord('E'), 0);
+  KBD_GETCHAR = $B201;
+
+{ Asks the keyboard server (a program like any other) for the next key. 0
+  means no key, no permission to read keys, or no server. }
 function App_GetChar: Word;
-begin App_GetChar := Word(Sys(4, 0, 0, 0, 0)); end;
+var
+  answer: QWord;
+begin
+  App_GetChar := 0;
+  if KbdPid < 0 then KbdPid := LongInt(Sys(14, QWord(@KbdName[0]), 0, 0, 0));
+  if KbdPid < 0 then Exit;
+  if App_Call(QWord(KbdPid), KBD_GETCHAR, 0, @answer) = 1 then
+    App_GetChar := Word(answer)
+  else
+    KbdPid := -1;            { the server may have been restarted: look it up again }
+end;
+
+function App_GetForeground: QWord;
+begin App_GetForeground := Sys(116, 0, 0, 0, 0); end;
 
 function App_SysInfo(kind: Cardinal): QWord;
 begin App_SysInfo := Sys(108, kind, 0, 0, 0); end;
@@ -390,6 +417,9 @@ begin
   App_CreateSharedBuffer := SysPair(101, destPid, numPages, @targetVAddr);
 end;
 
+function App_Terminate(tid: QWord): QWord;
+begin App_Terminate := Sys(115, tid, 0, 0, 0); end;
+
 function App_Elevate(target: QWord): QWord;
 begin App_Elevate := Sys(112, target, 0, 0, 0); end;
 
@@ -443,6 +473,12 @@ asm
   mov eax, esi
   mov dx, di
   out dx, ax
+end;
+
+function App_InDword(port: Word): Cardinal; assembler; nostackframe;
+asm
+  mov dx, di
+  in eax, dx
 end;
 
 procedure App_OutDword(port: Word; value: Cardinal); assembler; nostackframe;

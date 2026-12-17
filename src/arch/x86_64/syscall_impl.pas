@@ -12,7 +12,7 @@
 
   CONTRACT THAT HAS ALREADY CAUSED A TRIPLE FAULT (AGENTS.md section 2.3):
   IsrSyscall does `mov rsp, rax; iretq` with whatever the dispatcher returns.
-  Only Disp_KeyboardRead returns a real RSP. Every other Disp_* returns a
+  No Disp_* returns an RSP. Every Disp_* returns a
   success/failure code and the dispatcher must discard it and fall through to
   `return currentRsp`; returning it instead sets RSP to 0 or 1.
   =========================================================================
@@ -26,11 +26,6 @@ unit syscall_impl;
 
 interface
 
-{ Returns the RSP to resume on: either currentRsp, or another thread's after a
-  context switch when no key was waiting. }
-function Disp_KeyboardRead(threadId: Integer; isKing: Boolean; ctx: PQWord;
-  currentRsp: QWord): QWord;
-
 { The functions below return a status code, NOT an RSP. }
 function Disp_HardwareReport(hwType: Cardinal; payload: QWord; isKing: Boolean): QWord;
 function Disp_MapFramebuffer(threadId: Integer; isKing: Boolean; ctx: PQWord): QWord;
@@ -40,7 +35,7 @@ procedure Disp_GrantPortAccess(port: Word; threadId: Integer; isKing: Boolean);
 
 implementation
 
-uses syscall_core, arch_interface, console, gdt, input_drv, ipc_kernel, kstate,
+uses syscall_core, arch_interface, console, gdt, ipc_kernel, kstate,
   pmm, scheduler, syscall_security, terminal, vmm, apic, arch_hal;
 
 const
@@ -70,69 +65,6 @@ end;
 function CurrentRoot: QWord; inline;
 begin
   CurrentRoot := Vmm_ReadCr3 and PHYS_MASK;
-end;
-
-{ ── Syscall 4: keyboard ──────────────────────────────────────────────────── }
-
-function Disp_KeyboardRead(threadId: Integer; isKing: Boolean; ctx: PQWord;
-  currentRsp: QWord): QWord;
-var
-  fg, i: Integer;
-  fgValid, allowed, found: Boolean;
-  c: Word;
-  q: PByte;
-  m: PByte;
-  irq: Boolean;
-begin
-  found := False;
-  c := 0;
-
-  fg := Sched_GetForegroundTask;
-  fgValid := (fg >= 0) and (fg < Sched_GetThreadCount) and (Sched_GetThreadActive(fg) <> 0);
-  allowed := (not fgValid) or (fg = threadId);
-
-  q := PByte(IpcK_GetQueue);
-  if allowed and (q <> nil) then
-  begin
-    for i := 0 to IpcK_GetMax - 1 do
-    begin
-      m := q + i * MSG_SIZE;
-      if (PCardinal(m + MSG_OFF_TYPE)^ = 1) and (PCardinal(m + MSG_OFF_SENDER)^ = 33) then
-      begin
-        { Claim the slot atomically; the ISR may be filling its neighbours. }
-        if Arch_AtomicExchange(PCardinal(m + MSG_OFF_LOCKED)^, 1) = 0 then
-        begin
-          if (PCardinal(m + MSG_OFF_TYPE)^ = 1) and (PCardinal(m + MSG_OFF_SENDER)^ = 33) then
-          begin
-            c := Kbd_ProcessScanCode(Byte(PQWord(m + MSG_OFF_PAYLOAD)^));
-            Arch_StoreFence;
-            PCardinal(m + MSG_OFF_TYPE)^ := 0;
-            Arch_StoreFence;
-            PCardinal(m + MSG_OFF_LOCKED)^ := 0;
-            found := True;
-            Break;
-          end;
-          PCardinal(m + MSG_OFF_LOCKED)^ := 0;
-        end;
-      end;
-    end;
-  end;
-
-  if found then
-  begin
-    Ctx_SetRet(ctx, c);
-    Disp_KeyboardRead := currentRsp;
-    Exit;
-  end;
-
-  { Nothing to read: sleep one tick and let someone else run. }
-  irq := Sched_AcquireSchedLockSafe;
-  Sched_SetThreadWakeUpTick(threadId, Sched_GetSystemTicks + 1);
-  Sched_SetThreadActive(threadId, 2);
-  Sched_ReleaseSchedLockSafe(irq);
-
-  Ctx_SetRet(ctx, 0);
-  Disp_KeyboardRead := Sched_SwitchTask(currentRsp);
 end;
 
 { ── Syscall 12: map physical memory ──────────────────────────────────────── }

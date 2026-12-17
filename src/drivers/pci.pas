@@ -21,13 +21,6 @@ unit pci;
 
 interface
 
-{ Read one dword of configuration space. Returns 0 for an out-of-range
-  bus/slot/function. }
-function Pci_ConfigRead(bus, slot, func: Word; offset: Byte): Cardinal;
-
-{ Print every device that answers on the bus (the `pci` shell builtin). }
-procedure Pci_ScanBus;
-
 { Clear Bus Master Enable on every device that is not a bridge or a display
   adapter. Stops a device DMAing into memory the kernel is about to reuse
   while it boots. }
@@ -35,7 +28,7 @@ procedure Pci_DisableAllBusMastering;
 
 implementation
 
-uses arch_interface, console, kstring, spinlock;
+uses arch_interface;
 
 const
   PCI_CONFIG_ADDRESS = $CF8;
@@ -44,104 +37,6 @@ const
 
   CLASS_BRIDGE  = $06;
   CLASS_DISPLAY = $03;
-
-var
-  PciLock: Cardinal = 0;
-
-procedure Fatal(const msg: AnsiString);
-begin
-  Con_SetColor($00FF0000);
-  Con_Print(W(msg));
-end;
-
-function Pci_ConfigRead(bus, slot, func: Word; offset: Byte): Cardinal;
-var
-  address: Cardinal;
-  irq: Byte;
-begin
-  Pci_ConfigRead := 0;
-  if bus > 255 then begin Fatal('[!] FATAL: Invalid PCI bus number!'#13#10); Exit; end;
-  if slot > 31 then begin Fatal('[!] FATAL: Invalid PCI slot number!'#13#10); Exit; end;
-  if func > 7 then begin Fatal('[!] FATAL: Invalid PCI function number!'#13#10); Exit; end;
-
-  address := (Cardinal(bus) shl 16) or (Cardinal(slot) shl 11) or
-             (Cardinal(func) shl 8) or (offset and $FC) or PCI_ENABLE_BIT;
-
-  irq := Spinlock_AcquireSafe_Pas(@PciLock);
-  Arch_WritePort32(PCI_CONFIG_ADDRESS, address);
-  Pci_ConfigRead := Arch_ReadPort32(PCI_CONFIG_DATA);
-  Spinlock_ReleaseSafe_Pas(@PciLock, irq);
-end;
-
-procedure Pci_ScanBus;
-var
-  bus, slot: Word;
-  reg0, reg8: Cardinal;
-  vendor, device: Word;
-  classCode: Byte;
-  count: Integer;
-begin
-  Con_SetColor($00FF00FF);
-  Con_Print(W('[*] Scanning PCI Bus for attached hardware...'#13#10));
-  Con_SetColor($00FFFFFF);
-
-  count := 0;
-
-  for bus := 0 to 255 do
-    for slot := 0 to 31 do
-    begin
-      reg0 := Pci_ConfigRead(bus, slot, 0, 0);
-      vendor := Word(reg0 and $FFFF);
-
-      if vendor = $FFFF then Continue;          { empty slot }
-
-      if vendor = $0000 then
-      begin
-        Fatal('[!] FATAL: Invalid PCI vendor ID!'#13#10);
-        Continue;
-      end;
-
-      device := Word(reg0 shr 16);
-      if (device = $0000) or (device = $FFFF) then
-      begin
-        Fatal('[!] FATAL: Invalid PCI device ID!'#13#10);
-        Continue;
-      end;
-
-      reg8 := Pci_ConfigRead(bus, slot, 0, $08);
-      classCode := Byte(reg8 shr 24);
-      if classCode = $00 then
-      begin
-        Fatal('[!] FATAL: Invalid PCI class code!'#13#10);
-        Continue;
-      end;
-
-      Con_Print(W('B:'));
-      Con_PrintHex(bus);
-      Con_Print(W(' S:'));
-      Con_PrintHex(slot);
-
-      Con_SetColor($00FFFF00);
-      Con_Print(W(' | Ven: '));
-      Con_PrintHex(vendor);
-      Con_Print(W(' Dev: '));
-      Con_PrintHex(device);
-
-      Con_SetColor($0000FFFF);
-      Con_Print(W(' | Class: '));
-      Con_PrintHex(classCode);
-
-      Con_Print(W(#13#10));
-      Con_SetColor($00FFFFFF);
-
-      Inc(count);
-    end;
-
-  Con_SetColor($0000FF00);
-  Con_Print(W('[+] Total PCI devices found: '));
-  Con_PrintHex(QWord(count));
-  Con_Print(W(#13#10));
-end;
 
 procedure Pci_DisableAllBusMastering;
 var
@@ -188,11 +83,6 @@ begin
         end;
       end;
     end;
-end;
-
-procedure Pci_ScanBus_Pas; cdecl; public name 'Pci_ScanBus_Pas';
-begin
-  Pci_ScanBus;
 end;
 
 procedure Pci_DisableAllBusMastering_Pas; cdecl; public name 'Pci_DisableAllBusMastering_Pas';

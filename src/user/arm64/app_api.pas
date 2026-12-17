@@ -98,6 +98,7 @@ procedure App_Power(op: Cardinal);
 procedure App_Logout;
 function  App_GetThreadUID(targetTid: Cardinal): Cardinal;
 procedure App_SetUID(uid: Cardinal);
+function  App_GetForeground: QWord;
 function  App_GetUID: Cardinal;
 function  App_ThreadSerial(tid: Cardinal): QWord;
 function  App_GetGID: Cardinal;
@@ -136,6 +137,7 @@ function  App_DropCaps(keep: QWord): QWord;
 function  App_Call(target, msgType, payload: QWord; reply: PQWord): QWord;
 function  App_Reply(client, value: QWord): QWord;
 { Auth server only (CAP_AUTHORITY): raise thread `target` to root. Slot 112. }
+function  App_Terminate(tid: QWord): QWord;
 function  App_Elevate(target: QWord): QWord;
 { Give the rights back after an elevation: (uid, gid, caps). Slot 113. }
 function  App_Unelevate(uid, gid, caps: QWord): QWord;
@@ -363,6 +365,7 @@ procedure App_Logout;                                     begin Sys(111, 0, 0, 0
 function  App_GetProcessInfoRaw(tid: Cardinal; buf: Pointer): LongInt; begin App_GetProcessInfoRaw := S_GetProcessInfo(tid, buf); end;
 function  App_GetThreadUID(targetTid: Cardinal): Cardinal; begin App_GetThreadUID := S_GetThreadUID(targetTid); end;
 procedure App_SetUID(uid: Cardinal);                 begin S_SetUID(uid); end;
+function  App_GetForeground: QWord;                 begin App_GetForeground := Sys(116, 0, 0, 0, 0); end;
 function  App_GetUID: Cardinal;                      begin App_GetUID := S_GetUID; end;
 function  App_ThreadSerial(tid: Cardinal): QWord;   begin App_ThreadSerial := Sys(114, tid, 0, 0, 0); end;
 function  App_GetGID: Cardinal;                      begin App_GetGID := Cardinal(Sys(92, $FFFFFFFF, 0, 0, 0)); end;
@@ -394,6 +397,7 @@ begin
   targetVAddr := 0;
   App_CreateSharedBuffer := S_CreateSharedBuffer(destPid, numPages, @targetVAddr);
 end;
+function  App_Terminate(tid: QWord): QWord; begin App_Terminate := Sys(115, tid, 0, 0, 0); end;
 function  App_Elevate(target: QWord): QWord; begin App_Elevate := Sys(112, target, 0, 0, 0); end;
 function  App_Unelevate(uid, gid, caps: QWord): QWord; begin App_Unelevate := Sys(113, uid, gid, caps, 0); end;
 function  App_FreeMem(addr, pages: QWord): QWord; begin App_FreeMem := S_FreeMem(addr, pages); end;

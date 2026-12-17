@@ -32,6 +32,13 @@ unit kstate;
 
 interface
 
+const
+  { Sender field of messages that come from an interrupt, not from a thread.
+    Thread ids are small, so no program can send with these: a server can
+    trust them. }
+  IRQ_SENDER_KEYBOARD = $FFFF0001;
+  IRQ_SENDER_MOUSE    = $FFFF000C;
+
 var
   { Physical base of the shared-memory window handed out by syscall 101.
     VMM skips these pages when tearing down a process's address space, so
@@ -55,6 +62,11 @@ var
   { Thread id of the ATA daemon (0 = not started). Only holders of CAP_ATA_RAW
     may send it requests. }
   kstate_AtaDaemonId: Cardinal = 0;
+  { Thread id of the power server (0 = none): the only thread that may ask the
+    kernel for the final power-off, and the receiver of shutdown requests. }
+  kstate_PowerDaemonId: Cardinal = 0;
+  { Thread id of the keyboard server (0 = none): the receiver of scancodes. }
+  kstate_KbdDaemonId: Cardinal = 0;
 
 { ── Scheduler state that non-scheduler modules need to observe ─────────────
 

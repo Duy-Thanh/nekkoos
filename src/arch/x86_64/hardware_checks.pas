@@ -29,7 +29,7 @@ procedure HwChecks_CheckHardwareError;
 
 implementation
 
-uses arch_interface, io, kstring, console, terminal, apic, input_drv, scheduler;
+uses arch_interface, io, kstring, console, terminal, apic, scancode, scheduler;
 
 const
   C_ENCKEY: array[0..20] of Byte = (

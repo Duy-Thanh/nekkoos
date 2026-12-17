@@ -9,7 +9,7 @@
   The kernel no longer parses command lines. The shell (a Ring-3 program)
   does that itself and asks for exactly four things:
 
-    108 SysInfo(kind)   free memory, uptime, platform scans, architecture
+    108 SysInfo(kind)   free memory, uptime
     109 Spawn(name, image, len, f)  start a program from an image in the caller's
                         memory (f bit 0: background)
     110 Power(op)       shut down or reboot (needs CAP_POWER)
@@ -29,19 +29,17 @@ interface
 const
   SYSINFO_FREE_MB   = 0;   { result: free memory in MiB }
   SYSINFO_UPTIME_MS = 1;   { result: milliseconds since boot }
-  SYSINFO_PCI_SCAN  = 2;   { prints the PCI device list on the console }
-  SYSINFO_DATE      = 3;   { prints the hardware clock on the console }
 
 { Each procedure sets the syscall return value itself (Ctx_SetRet). }
 procedure Proc_SysInfo(kind: Cardinal; currentTicks: QWord; ctx: PQWord);
 procedure Proc_Spawn(id: Integer; callerCaps: QWord; ctx: PQWord);
-procedure Proc_Power(op: Cardinal; callerCaps: QWord; ctx: PQWord);
+procedure Proc_Power(id: Integer; op: Cardinal; callerCaps: QWord; ctx: PQWord);
 procedure Proc_Logout(id: Integer; ctx: PQWord);
 
 implementation
 
 uses libc, arch_interface, console, kstring, heap, pmm, scheduler, syscall_security,
-  syscall_impl, syscall_core, arch_hal, boot_bundle, program_loader, power, pci, terminal, caps;
+  syscall_impl, syscall_core, arch_hal, kstate, boot_bundle, program_loader, power, pci, terminal, caps;
 
 const
   MAX_IMAGE_BYTES = 1024 * 1024;
@@ -151,18 +149,6 @@ begin
     SYSINFO_UPTIME_MS:
       { currentTicks counts timer ticks, not milliseconds. }
       Ctx_SetRet(ctx, currentTicks * 1000 div Hal_TickFrequency);
-    SYSINFO_PCI_SCAN:
-      begin
-        Pci_ScanBus;
-        Con_SetColor($00FFFFFF);
-        Ctx_SetRet(ctx, 1);
-      end;
-    SYSINFO_DATE:
-      begin
-        Hal_PrintWallClock;
-        Con_SetColor($00FFFFFF);
-        Ctx_SetRet(ctx, 1);
-      end;
   end;
 end;
 
@@ -199,7 +185,9 @@ begin
   Con_SetColor($00FFFFFF);
 end;
 
-procedure Proc_Power(op: Cardinal; callerCaps: QWord; ctx: PQWord);
+{ op 0 shut down, 1 reboot: forwarded to the power server, which sequences it.
+  op 2 / 3: the final power-off / reset, accepted only from the power server. }
+procedure Proc_Power(id: Integer; op: Cardinal; callerCaps: QWord; ctx: PQWord);
 begin
   Ctx_SetRet(ctx, 0);
   if (callerCaps and CAP_POWER) = 0 then
@@ -208,7 +196,17 @@ begin
     Con_SetColor($00FFFFFF);
     Exit;
   end;
-  if op = 0 then Power_Shutdown else Power_Reboot;
+  case op of
+    0, 1:
+      begin
+        { No server (not started yet, or died): do the final act directly. }
+        if not Power_Request(op = 0) then Power_Final(op = 0)
+        else Ctx_SetRet(ctx, 1);
+      end;
+    2, 3:
+      if (kstate_PowerDaemonId <> 0) and (Cardinal(id) = kstate_PowerDaemonId) then
+        Power_Final(op = 2);
+  end;
 end;
 
 procedure Proc_Logout(id: Integer; ctx: PQWord);

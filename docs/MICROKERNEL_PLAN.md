@@ -1,6 +1,6 @@
 # Kế hoạch đại tu: microkernel thật và bỏ PE
 
-Trạng thái: **G0 đến G4, G5.1 (shell ra Ring 3), G5.2 (sudo/mật khẩu ra `auth_app`) và G5.3 (kernel không còn driver FAT16/ATA) đã xong** (2026-12-17, x86_64; ARM64 chưa build lại). G5.4 trở đi chưa làm.
+Trạng thái: **G0 đến G4, G5.1 (shell ra Ring 3), G5.2 (sudo/mật khẩu ra `auth_app`) G5.3 (kernel không còn driver FAT16/ATA) và G5.4 (bàn phím, chuột, PCI, power ra Ring 3) đã xong** (2026-12-17, x86_64; ARM64 chưa build lại). `date` ra `CLOCK.EXE`, test chuột đã có. G5.5 trở đi chưa làm. Nợ ARM64 (G6): `boot_arm64.pas` còn gọi `Fat16K_*`, cần server bàn phím UART và power; `Hal_PrintWallClock` còn ở bản ARM64; `RTC_GetSeconds` chỉ trả trường giây (ảnh hưởng syscall 96).
 Cả ba quyết định ở §5 đã được chấp thuận: ELF, capability, ARM64 được phép lệch.
 §1 mô tả hiện trạng **trước** G0/G1/G2.
 
