@@ -228,7 +228,6 @@ var
   c: Word;
 begin
   CheckPassword := 3;
-  ChangeDirectoryIPC(W('\'));
   if not ChangeDirectoryIPC(W('ETC')) then Exit;
   passSize := ReadFileIPC(W('PASSWD'), @PassFileBuf[0], 4096);
   ChangeDirectoryIPC(W('\'));
@@ -280,7 +279,6 @@ var
   same: Boolean;
 begin
   InSudoers := False;
-  ChangeDirectoryIPC(W('\'));
   if not ChangeDirectoryIPC(W('ETC')) then Exit;
   size := ReadFileIPC(W('SUDOERS'), @SudoersBuf[0], 1024);
   ChangeDirectoryIPC(W('\'));
