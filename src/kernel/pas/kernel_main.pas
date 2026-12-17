@@ -35,8 +35,7 @@ interface
 implementation
 
 uses arch_interface, arch_hal, io, kstring, libc, pmm, memmap_scan, heap,
-  ipc_kernel, prng, strandscheduler, scheduler, ata_kernel, fat16_kernel,
-  input_drv, program_loader, console, terminal, kstate, kernel_core, caps, boot_bundle;
+  ipc_kernel, prng, strandscheduler, scheduler, input_drv, program_loader, console, terminal, kstate, kernel_core, caps, boot_bundle;
 
 const
   { How long a daemon may take to report ready before it is treated as stuck. }
@@ -85,6 +84,8 @@ var
   SpawnedAtaId: Integer = -1;
   SpawnedFatId: Integer = -1;
   SpawnedMouseId: Integer = -1;
+  AtaUp: Boolean = False;
+  FatUp: Boolean = False;
 
 { Drain the boot thread's mailbox, recording who answered the handshake. }
 procedure DrainHandshakes;
@@ -97,13 +98,11 @@ begin
   begin
     if (rType = IPC_ATA_READY) and (Integer(rSender) = SpawnedAtaId) then
     begin
-      Ata_SetDaemonId(rSender);
-      Ata_SetUseDaemon(True);
+      AtaUp := True;
     end
     else if (rType = IPC_FAT16_READY) and (Integer(rSender) = SpawnedFatId) then
     begin
-      Fat16K_SetDaemonId(rSender);
-      Fat16K_SetUseDaemon(True);
+      FatUp := True;
     end
     else if (rType = IPC_MOUSE_READY) and (Integer(rSender) = SpawnedMouseId) then
     begin
@@ -123,7 +122,7 @@ end;
 procedure IdleHook;
 begin
   if (Sched_GetCurrentThreadId = 0) and
-     ((not Ata_GetUseDaemon) or (not Fat16K_GetUseDaemon)) then
+     ((not AtaUp) or (not FatUp)) then
     DrainHandshakes;
 end;
 
@@ -139,7 +138,6 @@ begin
   SpawnDaemon := -1;
   size := 0;
   raw := Bundle_Load(name, @size);
-  if raw = nil then raw := Fat16K_ReadFile(name, @size, -1);
   if raw = nil then
   begin
     if required then
@@ -225,7 +223,6 @@ begin
 
   Heap_Init;
   Con_EnableShadowBuffer;
-  Fat16K_Init;
 
   { ── Phase 3: interrupts ── }
   Hal_InitInterrupts;
@@ -294,10 +291,11 @@ begin
   SpawnedAtaId := SpawnDaemon(W('ATA.EXE'), True, 3, CAP_IOPORT or CAP_DMA);
 
   fatDaemonId := SpawnDaemon(W('FAT16.EXE'), True, 3, CAP_ATA_RAW);
-  Fat16K_SetTrustedThreadId(fatDaemonId);
   SpawnedFatId := fatDaemonId;
 
-  if SpawnedAtaId > 0 then Ata_SetDaemonId(Cardinal(SpawnedAtaId));
+  { The ATA daemon accepts raw sector requests only from holders of CAP_ATA_RAW
+    (syscall 5 checks this against the id recorded here). }
+  if SpawnedAtaId > 0 then kstate_AtaDaemonId := Cardinal(SpawnedAtaId);
 
   { The id is needed later: a lost mouse handshake is repaired by killing this
     thread and starting a fresh one. }
@@ -309,28 +307,28 @@ begin
     next timer tick has driven the scheduler. }
   daemonWaitStart := Hal_Ticks;
   mouseRestarts := 0;
-  while not (Ata_GetUseDaemon and Fat16K_GetUseDaemon and Mouse_GetUseDaemon) do
+  while not (AtaUp and FatUp and Mouse_GetUseDaemon) do
   begin
     Arch_CompilerFence;
 
     DrainHandshakes;
 
-    if Ata_GetUseDaemon and Fat16K_GetUseDaemon and Mouse_GetUseDaemon then Break;
+    if AtaUp and FatUp and Mouse_GetUseDaemon then Break;
 
     if Hal_Ticks - daemonWaitStart > Hal_MsToTicks(DAEMON_READY_MS) then
     begin
       Con_SetColor($00FF0000);
       { ATA and FAT16 cannot be restarted: login is read off the FAT16 volume,
         so without them there is nothing to boot into. They are given up on. }
-      if not Ata_GetUseDaemon then
+      if not AtaUp then
       begin
         Con_Print(W('[!] Timeout waiting for ATA handshake! Proceeding anyway.'#13#10));
-        Ata_SetUseDaemon(True);
+        AtaUp := True;
       end;
-      if not Fat16K_GetUseDaemon then
+      if not FatUp then
       begin
         Con_Print(W('[!] Timeout waiting for FAT16 handshake! Proceeding anyway.'#13#10));
-        Fat16K_SetUseDaemon(True);
+        FatUp := True;
       end;
 
       if not Mouse_GetUseDaemon then
@@ -397,7 +395,6 @@ begin
 
   size := 0;
   raw := Bundle_Load(W('SYSLOGON.EXE'), @size);
-  if raw = nil then raw := Fat16K_ReadFile(W('SYSLOGON.EXE'), @size, -1);
   if raw <> nil then
     Program_LoadAndRun(raw, size, False, False, True, CAPS_ALL, W('SYSLOGON.EXE'), 2)
   else

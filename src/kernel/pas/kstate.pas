@@ -52,6 +52,9 @@ var
   { Physical address of the ACPI RSDP, as found by the bootloader. Returned by
     syscall 11 for the ACPI daemon. }
   kstate_AcpiRsdp: QWord = 0;
+  { Thread id of the ATA daemon (0 = not started). Only holders of CAP_ATA_RAW
+    may send it requests. }
+  kstate_AtaDaemonId: Cardinal = 0;
 
 { ── Scheduler state that non-scheduler modules need to observe ─────────────
 

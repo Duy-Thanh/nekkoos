@@ -56,13 +56,11 @@ function Disp_GlobalSharedMemory(threadId: Integer): QWord;
 function Disp_AllocateHeap(threadId: Integer; numPages: QWord; isKing: Boolean): QWord;
 function Disp_SharedMemoryPipeline(callerId, targetPid: Integer; numPages: QWord;
   outTargetVAddr: PQWord): QWord;
-procedure Disp_AtaLockAcquire;
-procedure Disp_AtaLockRelease;
 procedure Disp_ResetCursor;
 
 implementation
 
-uses console, ata_kernel, libc, pmm, scheduler, kstate, syscall_security, terminal, arch_hal;
+uses console, libc, pmm, scheduler, kstate, syscall_security, terminal, arch_hal;
 
 const
   PAGE = HAL_PAGE_SIZE;
@@ -542,16 +540,6 @@ begin
 
   outTargetVAddr^ := targetVAddr;
   Disp_SharedMemoryPipeline := myVAddr;
-end;
-
-procedure Disp_AtaLockAcquire;
-begin
-  Ata_HwLockAcquire;
-end;
-
-procedure Disp_AtaLockRelease;
-begin
-  Ata_HwLockRelease;
 end;
 
 end.

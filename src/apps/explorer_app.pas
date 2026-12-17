@@ -36,7 +36,7 @@ procedure AppMain; cdecl; public name 'AppMain';
 
 implementation
 
-uses app_api, libc;
+uses app_api, fs_client, libc;
 
 const
   { IPC type 10: hand the compositor a buffer to blit as the backdrop. }
@@ -442,22 +442,22 @@ begin
             begin
               if (clickY >= ICON_Y + ICON_ROW0) and (clickY <= ICON_Y + ICON_ROW0 + ICON_HIT_MAX) then
               begin
-                App_Spawn(@CmdShell[0], True);
+                Fs_Spawn(@CmdShell[0], True);
                 iconClicked := True;
               end
               else if (clickY >= ICON_Y + ICON_ROW1) and (clickY <= ICON_Y + ICON_ROW1 + ICON_HIT_MAX) then
               begin
-                App_Spawn(@CmdTop[0], True);
+                Fs_Spawn(@CmdTop[0], True);
                 iconClicked := True;
               end
               else if (clickY >= ICON_Y + ICON_ROW2) and (clickY <= ICON_Y + ICON_ROW2 + ICON_HIT_MAX) then
               begin
-                App_Spawn(@CmdMyPc[0], True);
+                Fs_Spawn(@CmdMyPc[0], True);
                 iconClicked := True;
               end
               else if (clickY >= ICON_Y + ICON_ROW3) and (clickY <= ICON_Y + ICON_ROW3 + ICON_HIT_MAX) then
               begin
-                App_Spawn(@CmdSetting[0], True);
+                Fs_Spawn(@CmdSetting[0], True);
                 iconClicked := True;
               end;
             end;

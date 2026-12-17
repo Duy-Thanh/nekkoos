@@ -39,7 +39,7 @@ done
 # kernel (docs/MICROKERNEL_PLAN.md).
 echo "[verify] core units do not depend on services..."
 core="pmm heap spinlock kstate ipc ipc_kernel scheduler scheduler_dispatch kernel_core vmm"
-services="fat16 fat16_kernel ata_kernel proc_syscalls kerncrypto input_drv pci power"
+services="fat16 proc_syscalls kerncrypto input_drv pci power"
 for u in $core; do
     f=$(ls src/kernel/pas/$u.pas src/arch/x86_64/$u.pas 2>/dev/null | head -1)
     [ -n "$f" ] || { echo "[verify] FAIL: core unit $u not found"; fail=1; continue; }

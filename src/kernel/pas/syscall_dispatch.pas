@@ -34,7 +34,7 @@ interface
 implementation
 
 uses arch_interface, console, kstring, libc, pmm, scheduler, ipc, ipc_kernel,
-  ata_kernel, fat16_kernel, kstate, syscall_security, syscall_impl, syscall_core, arch_hal,
+  kstate, syscall_security, syscall_impl, syscall_core, arch_hal,
   proc_syscalls, caps;
 
 const
@@ -112,7 +112,7 @@ begin
   if (IsPrivilegedIpcType(msgType) <> 0) and ((callerCaps and CAP_IPC_PRIV) = 0) then Exit;
   { Raw sector access to the ATA daemon needs CAP_ATA_RAW, a right the kernel
     gave to the FAT16 daemon when it spawned it. }
-  if (Ata_GetDaemonId <> 0) and (receiverId = Ata_GetDaemonId) and
+  if (kstate_AtaDaemonId <> 0) and (receiverId = kstate_AtaDaemonId) and
      ((callerCaps and CAP_ATA_RAW) = 0) then Exit;
 
   if waitUntil <> 0 then
@@ -478,18 +478,6 @@ begin
       else
         Ctx_SetRet(ctx, Disp_RedirectFramebuffer(Ctx_GetArg(ctx, 1), Cardinal(Ctx_GetArg(ctx, 2)),
           Cardinal(Ctx_GetArg(ctx, 3)), Cardinal(Ctx_GetArg(ctx, 4)), True));
-
-    { 60 / 61: shared ATA hardware lock for ATA.EXE }
-    60:
-      begin
-        Disp_AtaLockAcquire;
-        Ctx_SetRet(ctx, 1);
-      end;
-    61:
-      begin
-        Disp_AtaLockRelease;
-        Ctx_SetRet(ctx, 1);
-      end;
 
     { 88: kernel builtin shell }
     { 108-111: what a shell needs from the kernel (proc_syscalls.pas) }

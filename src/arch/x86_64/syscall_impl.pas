@@ -40,7 +40,7 @@ procedure Disp_GrantPortAccess(port: Word; threadId: Integer; isKing: Boolean);
 
 implementation
 
-uses syscall_core, arch_interface, console, ata_kernel, gdt, input_drv, ipc_kernel, kstate,
+uses syscall_core, arch_interface, console, gdt, input_drv, ipc_kernel, kstate,
   pmm, scheduler, syscall_security, terminal, vmm, apic, arch_hal;
 
 const

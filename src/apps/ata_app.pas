@@ -11,14 +11,9 @@
   port itself; it asks this daemon over IPC. That split exists so the disk
   stack has exactly one port-level user at a time.
 
-  THE SHARED-HARDWARE LOCK IS THE WHOLE POINT
-  The kernel's own raw ATA driver runs on the other cores (SMP). Two
-  entities driving 0x1F0-0x1F7 concurrently corrupt each other's command
-  protocol. Every raw IN/OUT below is therefore bracketed by
-  App_AcquireAtaHw / App_ReleaseAtaHw (syscalls 60/61). Note the lock is
-  held across SyscallYield inside the busy-wait loops: the lock is a
-  hardware lock, not a thread lock, and releasing it mid-transaction would
-  hand a half-issued command to the kernel.
+  ONLY DRIVER OF PORTS 0x1F0-0x1F7
+  The kernel has no ATA driver of its own any more, so there is no shared
+  hardware to lock: this daemon is the one and only user of the controller.
 
   SIZE IS DETECTED, NEVER ASSUMED
   DetectDiskSize issues IDENTIFY DEVICE and caches words 60/61. Hardcoding
@@ -228,9 +223,7 @@ var
   status: Byte;
 begin
   if not IsPortGranted(ATA_PORT_STATUS) then Exit(False);
-  App_AcquireAtaHw;
   status := AtaReadStatus;
-  App_ReleaseAtaHw;
   IsATAControllerSupported := status <> $FF;
 end;
 
@@ -245,7 +238,6 @@ var
   flushed: Boolean;
   status: Byte;
 begin
-  App_AcquireAtaHw;
 
   flushed := False;
   attempt := 1;
@@ -278,7 +270,6 @@ begin
   if not flushed then
     App_Print(W('[!!!] ATA FATAL: Cache flush-on-exit failed after all retries! DATA LOSS POSSIBLE!'#13#10));
 
-  App_ReleaseAtaHw;
 end;
 
 { Shared tail of the read/write request loops: wait for BSY to clear, then
@@ -332,9 +323,7 @@ begin
 
   { Learn the real capacity before serving the first request - afterwards
     the alternative is reading past the end of the image. }
-  App_AcquireAtaHw;
   DetectDiskSize;
-  App_ReleaseAtaHw;
 
   SharedAddr := App_GetSharedMem;
   if SharedAddr = 0 then
@@ -378,14 +367,12 @@ begin
           Continue;
         end;
 
-        App_AcquireAtaHw;
 
         App_OutByte(ATA_PORT_DRIVE_HEAD,
           Word(Cardinal(ATA_DRIVE_LBA) or ((lba shr 24) and Cardinal($0F))));
 
         if not WaitATA then
         begin
-          App_ReleaseAtaHw;
           App_SendIPC(clientId, IPC_ATA_ERROR, 0);
           Continue;
         end;
@@ -400,12 +387,10 @@ begin
         begin
           for i := 0 to ATA_SECTOR_WORDS - 1 do
             AtaRaw[i] := App_InWord(ATA_PORT_DATA);
-          App_ReleaseAtaHw;
           App_SendIPC(clientId, IPC_ATA_READ_DONE, SharedAddr);
         end
         else
         begin
-          App_ReleaseAtaHw;
           App_SendIPC(clientId, IPC_ATA_ERROR, 0);
         end;
       end
@@ -422,14 +407,12 @@ begin
           Continue;
         end;
 
-        App_AcquireAtaHw;
 
         App_OutByte(ATA_PORT_DRIVE_HEAD,
           Word(Cardinal(ATA_DRIVE_LBA) or ((lba shr 24) and Cardinal($0F))));
 
         if not WaitATA then
         begin
-          App_ReleaseAtaHw;
           App_SendIPC(clientId, IPC_ATA_ERROR, 0);
           Continue;
         end;
@@ -447,7 +430,6 @@ begin
           if AtaRaw = nil then
           begin
             App_Print(W('[!] FATAL: Null ATA raw buffer in Read!'#13#10));
-            App_ReleaseAtaHw;
             App_SendIPC(clientId, IPC_ATA_ERROR, 0);
             Continue;
           end;
@@ -478,7 +460,6 @@ begin
           end;
         end;
 
-        App_ReleaseAtaHw;
         if not isError then App_SendIPC(clientId, IPC_ATA_WRITE_DONE, SharedAddr)
         else App_SendIPC(clientId, IPC_ATA_ERROR, 0);
       end
@@ -488,7 +469,6 @@ begin
         --------------------------------------------------------------- }
       else if msgType = IPC_ATA_FLUSH then
       begin
-        App_AcquireAtaHw;
 
         App_OutByte(ATA_PORT_STATUS, ATA_CMD_FLUSH);
         isError := False;
@@ -506,7 +486,6 @@ begin
           App_Yield;
         end;
 
-        App_ReleaseAtaHw;
         if not isError then App_SendIPC(clientId, IPC_ATA_FLUSH_DONE, 0)
         else App_SendIPC(clientId, IPC_ATA_ERROR, 0);
       end

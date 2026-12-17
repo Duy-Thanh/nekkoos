@@ -43,7 +43,7 @@ procedure Power_LegacyReboot;
 
 implementation
 
-uses arch_interface, io, kstring, terminal, scheduler, ipc_kernel, ata_kernel, arch_hal;
+uses arch_interface, io, kstring, terminal, scheduler, ipc_kernel, arch_hal;
 
 procedure HAL_Reboot; cdecl; external name 'HAL_Reboot';
 procedure HAL_Shutdown; cdecl; external name 'HAL_Shutdown';
@@ -56,19 +56,6 @@ const
 procedure BroadcastApocalypse;
 begin
   Hal_FreezeOtherCores;
-end;
-
-{ Give a running ATA PIO transfer up to spinLimit halts to finish. }
-procedure WaitAtaIdleBeforeApocalypse(spinLimit: Integer);
-var
-  spins: Integer;
-begin
-  spins := 0;
-  while Ata_HwLockIsLocked and (spins < spinLimit) do
-  begin
-    Io_Hlt;
-    Inc(spins);
-  end;
 end;
 
 function NameIs(t: Integer; a, b, c: Char): Boolean;
@@ -209,9 +196,7 @@ begin
     end;
   end;
 
-  { 4. From here the kernel talks to the disk itself. }
-  Ata_SetUseDaemon(False);
-  Ata_FlushCache;
+  { The ATA daemon flushed the drive's cache when it was told to shut down. }
 
   { 5. Delegate the power operation to the ACPI daemon. }
   if acpiPid <> -1 then
@@ -230,7 +215,6 @@ begin
   { 6. The daemon failed. This is the only place the other cores get frozen. }
   Sched_SetReady(False);
   Io_Cli;
-  WaitAtaIdleBeforeApocalypse(2000);
   BroadcastApocalypse;
 
   { Without an ACPI daemon (ARM64: power is PSCI, owned by the HAL) this is

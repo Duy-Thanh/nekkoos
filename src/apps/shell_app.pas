@@ -44,7 +44,7 @@ procedure AppMain; cdecl; public name 'AppMain';
 
 implementation
 
-uses app_api, libc, kstring;
+uses app_api, fs_client, libc, kstring;
 
 const
   { --- SharedMemoryBlock layout (C#: fixed byte fields, pack = 1) ---
@@ -986,13 +986,13 @@ begin
         ShellPrint(W('[!] Usage: run <program>   |   daemon <program>'#10))
 
       else if StrStarts(SharedCmdBuffer, W('run ')) then
-        App_Spawn(SharedCmdBuffer + 4, False)
+        Fs_Spawn(SharedCmdBuffer + 4, False)
 
       else if StrStarts(SharedCmdBuffer, W('daemon ')) then
-        App_Spawn(SharedCmdBuffer + 7, True)
+        Fs_Spawn(SharedCmdBuffer + 7, True)
 
       else if elevated then
-        App_Spawn(SharedCmdBuffer, False)
+        Fs_Spawn(SharedCmdBuffer, False)
 
       else
       begin
