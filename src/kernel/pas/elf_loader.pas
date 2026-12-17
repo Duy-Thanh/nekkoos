@@ -6,8 +6,7 @@
   =========================================================================
   MODULE: elf_loader - load a static ELF64 executable as a user process.
 
-  The counterpart of pe_loader for architectures whose user programs are ELF
-  (ARM64). The image is untrusted: every header field is bounds-checked
+  The image is untrusted: every header field is bounds-checked
   against the buffer, segments must lie in user address space
   (>= Hal_UserVaMin, canonical), and each is copied page by page into freshly
   allocated frames mapped through arch_hal.
@@ -23,7 +22,7 @@ unit elf_loader;
 interface
 
 { Parse and load `image` (size bytes) and start it as a user thread named
-  `name` (UTF-16). Flags as for PELoader_LoadAndRun. Returns the thread id, or
+  `name` (UTF-16). forceRoot gives the thread UID 0. Returns the thread id, or
   -1 when the image is rejected or memory runs out; nothing is left allocated
   on failure. }
 function ElfLoader_Spawn(image: PByte; size: QWord; runInBackground, isJailed,
@@ -69,6 +68,7 @@ var
   off, vaddr, filesz, memsz, va, pageVa, pageEnd, copyFrom, n, total: QWord;
   space: QWord;
   frame: PByte;
+  perms: QWord;
   pagesUsed: Cardinal;
   lo, hi: QWord;
 
@@ -122,12 +122,21 @@ begin
     total := (pageEnd - pageVa) div PAGE;
     if pagesUsed + total > MAX_PAGES then begin Abort; Exit; end;
 
+    { p_flags: 1 = execute, 2 = write. }
+    perms := HAL_MAP_USER_RO;
+    if (Rd32(ph + 4) and 2) <> 0 then perms := HAL_MAP_USER_RW;
+    if (Rd32(ph + 4) and 1) <> 0 then
+    begin
+      if (Rd32(ph + 4) and 2) <> 0 then perms := HAL_MAP_USER_RWX
+      else perms := HAL_MAP_USER_RX;
+    end;
+
     va := pageVa;
     while va < pageEnd do
     begin
       frame := PByte(Pmm_AllocatePage);       { zero-filled }
       if frame = nil then begin Abort; Exit; end;
-      Hal_MapPageIn(QWord(frame), va, HAL_MAP_USER_RW, space);
+      Hal_MapPageIn(QWord(frame), va, perms, space);
       Inc(pagesUsed);
 
       { Bytes of this segment's file data that fall inside this page. }

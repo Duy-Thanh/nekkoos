@@ -36,6 +36,10 @@ const
   HAL_MAP_USER_RO   = QWord(3);     { user read-only }
   HAL_MAP_USER_GUARD = QWord(4);    { user, NOT present: a guard page }
   HAL_MAP_USER_DEVICE = QWord(5);  { user read/write device memory (MMIO), never executable }
+  { ARM64 user RW pages are still executable at EL0 (the images are one RWX
+    segment), so these two are the same mapping there for now. }
+  HAL_MAP_USER_RX   = QWord(2);
+  HAL_MAP_USER_RWX  = QWord(2);
   HAL_PAGE_SIZE     = 4096;
 
 { ── Syscall register frame ────────────────────────────────────────────────── }
@@ -65,9 +69,6 @@ procedure Hal_InitInterrupts;
 
 { Start the scheduler tick at roughly `hz`. Needs the scheduler. }
 procedure Hal_StartTimer(hz: Cardinal);
-
-{ Build the user-mode API page (x86: the vDSO). Needs the page allocator. }
-procedure Hal_InitUserApi;
 
 { Allow interrupts on this CPU. }
 procedure Hal_EnableInterrupts;
@@ -123,10 +124,6 @@ function Hal_CreateUserAddressSpace: QWord;
   yet (or whose pages the caller frees itself). For a load that failed half-way. }
 procedure Hal_DiscardAddressSpaceRoot(space: QWord);
 
-{ Physical address of the page of user-mode API stubs (the vDSO). Each process
-  gets a private copy of it mapped at a randomised address. }
-function Hal_UserApiPage: QWord;
-
 { Can this be a valid virtual address on this architecture? }
 function Hal_IsCanonical(addr: QWord): Boolean;
 
@@ -174,6 +171,10 @@ function Hal_InterruptsEnabled: Boolean;
   pointers handed to the kernel by user programs. }
 function Hal_IsUserPageMapped(space, virt: QWord): Boolean;
 
+{ May user mode access every byte of [virt, virt+len)? (ARM64 does not check
+  writability yet.) }
+function Hal_IsUserRangeOk(space, virt, len: QWord; write: Boolean): Boolean;
+
 { Name of this architecture as `uname` prints it (UTF-16, static). }
 function Hal_ArchName: PWord;
 
@@ -189,7 +190,6 @@ function Hal_HasPortIo: Boolean;
 function Hal_ElfMachine: Word;
 
 { PE Machine value of this architecture's PE programs, or 0 when it runs none. }
-function Hal_PeMachine: Word;
 
 { Lowest virtual address user mappings may use; below it the kernel owns the
   address space. }
@@ -228,6 +228,11 @@ const
 { Next byte the UART received, if any. Called from the UART interrupt. }
 function Arm64_UartReadByte(out b: Byte): Boolean;
 procedure Arm64_UartClearInterrupt;
+
+{ No port I/O on ARM64. }
+function Hal_GrantIoPort(thread: Integer; port: Word): Boolean;
+procedure Hal_LoadIoPorts(core: Cardinal; thread: Integer);
+procedure Hal_ClearIoPorts(thread: Integer);
 
 implementation
 
@@ -461,12 +466,6 @@ begin
   while True do Arch_Halt;
 end;
 
-procedure Hal_InitUserApi;
-begin
-  { No user mode yet, so no user API page to build. Hal_UserApiPage stops the
-    machine if anything asks for one before EL0 support exists. }
-end;
-
 procedure Hal_EnableInterrupts;
 begin
   Arch_EnableInterrupts;
@@ -620,12 +619,6 @@ begin
   l0 := PQWord(space);
   if (l0[0] and PTE_VALID) <> 0 then Pmm_FreePage(Pointer(l0[0] and ADDR_MASK));
   Pmm_FreePage(l0);
-end;
-
-function Hal_UserApiPage: QWord;
-begin
-  Unimplemented('Hal_UserApiPage');
-  Hal_UserApiPage := 0;
 end;
 
 function Hal_IsCanonical(addr: QWord): Boolean;
@@ -834,6 +827,22 @@ begin
   Hal_IsUserPageMapped := ((e and 3) = 3) and ((e and PTE_AP_EL0) <> 0);
 end;
 
+function Hal_IsUserRangeOk(space, virt, len: QWord; write: Boolean): Boolean;
+var
+  page, last: QWord;
+begin
+  Hal_IsUserRangeOk := False;
+  if (len = 0) or (virt + len < virt) then Exit;
+  page := virt and not QWord(HAL_PAGE_SIZE - 1);
+  last := (virt + len - 1) and not QWord(HAL_PAGE_SIZE - 1);
+  while page <= last do
+  begin
+    if not Hal_IsUserPageMapped(space, page) then Exit;
+    Inc(page, HAL_PAGE_SIZE);
+  end;
+  Hal_IsUserRangeOk := True;
+end;
+
 const
   ArchNameStr: array[0..7] of Word = (Ord('a'), Ord('a'), Ord('r'), Ord('c'), Ord('h'), Ord('6'), Ord('4'), 0);
 
@@ -850,11 +859,6 @@ end;
 function Hal_UserVaMax: QWord;
 begin
   Hal_UserVaMax := QWord($0000800000000000);
-end;
-
-function Hal_PeMachine: Word;
-begin
-  Hal_PeMachine := 0;   { no PE programs on this architecture }
 end;
 
 function Hal_ElfMachine: Word;
@@ -882,6 +886,19 @@ procedure Hal_SetKernelStack(core: Cardinal; stackTop: QWord);
 begin
   { Nothing to do: on ARM64 an exception from EL0 simply continues on SP_EL1,
     which is wherever the frame pop left it (the thread's kernel stack top). }
+end;
+
+function Hal_GrantIoPort(thread: Integer; port: Word): Boolean;
+begin
+  Hal_GrantIoPort := False;
+end;
+
+procedure Hal_LoadIoPorts(core: Cardinal; thread: Integer);
+begin
+end;
+
+procedure Hal_ClearIoPorts(thread: Integer);
+begin
 end;
 
 end.

@@ -184,7 +184,7 @@ begin
   end;
 
   for p := 0 to numPages - 1 do
-    Vmm_MapPageIn(fbPhys + p * PAGE, vAddr + p * PAGE, $07, Pointer(currentPml4));
+    Vmm_MapPageIn(fbPhys + p * PAGE, vAddr + p * PAGE, HAL_MAP_USER_RW, Pointer(currentPml4));
 
   Sched_SetThreadHeapBase(threadId, Sched_GetThreadHeapBase(threadId) + numPages * PAGE + PAGE);
   Sched_SetThreadVirtPages(threadId, Sched_GetThreadVirtPages(threadId) + Cardinal(numPages));
@@ -196,9 +196,9 @@ end;
 
 function Disp_FramebufferDims(ptrWidth, ptrHeight, ptrScanLine: PQWord): QWord;
 begin
-  if (ptrWidth <> nil) and IsValidUserPtr(QWord(ptrWidth)) then ptrWidth^ := Con_GetWidth;
-  if (ptrHeight <> nil) and IsValidUserPtr(QWord(ptrHeight)) then ptrHeight^ := Con_GetHeight;
-  if (ptrScanLine <> nil) and IsValidUserPtr(QWord(ptrScanLine)) then ptrScanLine^ := Con_GetScanLine;
+  if (ptrWidth <> nil) and IsUserRange(QWord(ptrWidth), 8, True) then ptrWidth^ := Con_GetWidth;
+  if (ptrHeight <> nil) and IsUserRange(QWord(ptrHeight), 8, True) then ptrHeight^ := Con_GetHeight;
+  if (ptrScanLine <> nil) and IsUserRange(QWord(ptrScanLine), 8, True) then ptrScanLine^ := Con_GetScanLine;
   Disp_FramebufferDims := 1;
 end;
 
@@ -206,7 +206,7 @@ function Disp_RedirectFramebuffer(newFb: QWord; w, h, sl: Cardinal; isKing: Bool
 begin
   Disp_RedirectFramebuffer := 0;
   if not isKing then Exit;
-  if IsValidUserPtr(newFb) then
+  if IsUserRange(newFb, QWord(sl) * h * 4, False) then
   begin
     Con_RedirectOutput(PCardinal(Pointer(newFb)), w, h, sl);
     Disp_RedirectFramebuffer := 1;
@@ -222,8 +222,7 @@ begin
     Sched_SetThreadPhantomDead(threadId, 1);
     Exit;
   end;
-  Gdt_SetCoreCount(Apic_GetCoreCount);
-  Gdt_GrantPortAccess(port);
+  Hal_GrantIoPort(threadId, port);
 end;
 
 end.

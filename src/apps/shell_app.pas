@@ -23,10 +23,6 @@
      are unit-level statics. Identical lifetime, and the 8 KB content
      captures no longer sit on the kernel stack at all.
 
-  2. TWO SYSCALLS HAVE NO app_api WRAPPER YET. SyscallCreateSharedBuffer and
-     SyscallSudoRun are bound locally below with AppApi_Slot + a call through
-     a procedural type, which is exactly how app_api builds its own wrappers.
-     When the wrappers land in app_api these two functions can be deleted.
   =========================================================================
 }
 
@@ -164,17 +160,6 @@ begin
   SharedRespData := PByte(PByte(SharedMem) + OFF_RESP_DATA);
 end;
 
-{ --------------------------------------------------------------------------
-  The two syscalls app_api does not wrap yet. The vDSO stubs are plain
-  `mov rax, imm32; int 0x80; ret` sequences, so they take arguments in the
-  normal System V integer registers and a direct call through the raw stub
-  address is the correct thing to do.
-  -------------------------------------------------------------------------- }
-{ These two used to be bound locally here because app_api had no wrapper for
-  them. app_api now provides App_CreateSharedBuffer and App_SudoRun directly
-  - and note the shared-buffer one was WRONG there (it passed the page count
-  where the kernel expects a pid) and is now hand-loaded in asm, since the
-  out-pointer must go in R8 and the target address returns in RBX. }
 function Sys_CreateSharedBuffer(destPid: Cardinal; numPages: QWord; addrOut: Pointer): QWord;
 var
   tgt: QWord;

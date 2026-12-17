@@ -26,7 +26,7 @@ stray=$(find src -name '*.cs' -print)
 if [ -n "$stray" ]; then echo "[verify] FAIL: C# sources present:"; echo "$stray"; fail=1; fi
 
 echo "[verify] no RTTI in any Pascal object..."
-for o in build/*.o; do
+for o in build/*.o build/user/*.o; do
     [ -e "$o" ] || continue
     if objdump -t "$o" 2>/dev/null | grep -qF 'RTTI_$'; then
         echo "[verify] FAIL: RTTI symbols in $o"
@@ -35,11 +35,32 @@ for o in build/*.o; do
     fi
 done
 
+# The core must not reach back into services that are on their way out of the
+# kernel (docs/MICROKERNEL_PLAN.md).
+echo "[verify] core units do not depend on services..."
+core="pmm heap spinlock kstate ipc ipc_kernel scheduler scheduler_dispatch kernel_core vmm"
+services="fat16 fat16_kernel ata_kernel internal_shell sudo_dispatch passwd_parser kerncrypto input_drv pci power"
+for u in $core; do
+    f=$(ls src/kernel/pas/$u.pas src/arch/x86_64/$u.pas 2>/dev/null | head -1)
+    [ -n "$f" ] || { echo "[verify] FAIL: core unit $u not found"; fail=1; continue; }
+    used=$(python3 - "$f" <<'PY'
+import re, sys
+src = re.sub(r'\{[^}]*\}|//.*', '', open(sys.argv[1], errors='replace').read())
+for clause in re.findall(r'\buses\b([^;]*);', src, re.I):
+    for name in clause.split(','):
+        print(name.strip().lower())
+PY
+)
+    for s in $services; do
+        if echo "$used" | grep -qx "$s"; then echo "[verify] FAIL: core unit $u uses service unit $s"; fail=1; fi
+    done
+done
+
 echo "[verify] image exports..."
 export_of() { objdump -p "$1" 2>/dev/null | grep -c "$2" || true; }
 [ -f Kernel.exe ] && [ "$(export_of Kernel.exe KernelMain)" -ge 1 ] || { echo "[verify] FAIL: Kernel.exe missing or does not export KernelMain"; fail=1; }
 for app in Shell.exe SysLogon.exe FAT16.exe ATA.exe Mouse.exe acpi.exe; do
-    [ -f "$app" ] && [ "$(export_of "$app" AppMain)" -ge 1 ] || { echo "[verify] FAIL: $app missing or does not export AppMain"; fail=1; }
+    [ -f "$app" ] && objdump -f "$app" | grep -q 'elf64-x86-64' || { echo "[verify] FAIL: $app missing or not an x86_64 ELF"; fail=1; }
 done
 [ -f efi/boot/bootx64.efi ] || { echo "[verify] FAIL: efi/boot/bootx64.efi missing"; fail=1; }
 

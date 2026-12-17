@@ -229,17 +229,6 @@ end;
   Execution of parsed commands (ported from InternalShell.cs)
   ======================================================================== }
 
-function UserPtrOk(ptr: QWord): Boolean;
-var
-  tid: Integer;
-begin
-  UserPtrOk := False;
-  if ptr < $1000 then Exit;
-  tid := Sched_GetCurrentThreadId;
-  if (tid < 0) or (tid >= Sched_GetThreadCount) then Exit;
-  UserPtrOk := Hal_IsUserPageMapped(Sched_GetThreadAddrSpaceRaw(tid), ptr);
-end;
-
 procedure Say(const msg: AnsiString);
 begin
   Con_Print(W(msg));
@@ -398,7 +387,7 @@ begin
   InternalShell_Dispatch := 0;
 
   cmdPtr := Ctx_GetArg(ctx, 1);
-  if (cmdPtr = 0) or (not UserPtrOk(cmdPtr)) then
+  if (cmdPtr = 0) or (not IsUserString(cmdPtr, 512)) then
   begin
     Ctx_SetRet(ctx, 0);
     Exit;

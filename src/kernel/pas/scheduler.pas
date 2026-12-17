@@ -739,6 +739,8 @@ begin
 
   { The ring-0 entry stack must follow the thread we are switching to. }
   if nextKStack <> 0 then Hal_SetKernelStack(coreId, nextKStack);
+  { Only the incoming thread's I/O ports stay open on this core. }
+  Hal_LoadIoPorts(coreId, bestId);
 
   if (nextPml4 = 0) or (not Hal_IsCanonical(nextPml4)) or
      (nextPml4 >= PhysLimit) then
@@ -887,6 +889,7 @@ begin
   end;
 
   s.Threads[id].Active := 3;
+  Hal_ClearIoPorts(id);       { the slot may be recycled }
   MemCopy(@s.Threads[id].FpuState[0], @s.Threads[0].FpuState[0], 512);
 
   coreId        := ReadCoreId;
@@ -1039,6 +1042,7 @@ begin
 
   s.Threads[id].UID := 9999;
   s.Threads[id].GID := 9999;
+  Hal_ClearIoPorts(id);
   s.Threads[id].AppHeapBase := 0;
   ClearMailbox(Cardinal(id));
 

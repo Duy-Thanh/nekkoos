@@ -39,6 +39,10 @@ interface
 
 function IsValidUserPtr_Pas(threadId: Int32; virtAddr: UInt64; pml4Phys: UInt64; totalPages: UInt64): Byte; cdecl; public name 'IsValidUserPtr_Pas';
 
+{ Is the whole page holding `virtAddr` user-accessible, and writable if asked?
+  Write access must be allowed at every level of the walk. }
+function IsUserPageAccess(virtAddr, pml4Phys, totalPages: UInt64; write: Boolean): Boolean;
+
 implementation
 
 { Standard x86-64 canonical address masks }
@@ -136,6 +140,28 @@ begin
   end;
 
   IsValidUserPtr_Pas := 1;
+end;
+
+function IsUserPageAccess(virtAddr, pml4Phys, totalPages: UInt64; write: Boolean): Boolean;
+var
+  table: PUInt64;
+  e, need: UInt64;
+  level: Integer;
+begin
+  IsUserPageAccess := False;
+  if (virtAddr < $1000) or (virtAddr > USER_VIRT_MAX) then Exit;
+  need := 1 or 4;                        { present + user }
+  if write then need := need or 2;       { + writable }
+  table := PUInt64(pml4Phys);
+  for level := 3 downto 0 do
+  begin
+    if (UInt64(table) = 0) or (UInt64(table) >= totalPages * 4096) then Exit;
+    e := table[(virtAddr >> (12 + 9 * level)) and $1FF];
+    if (e and need) <> need then Exit;
+    if (level = 1) and ((e and $80) <> 0) then Break;   { 2 MiB page }
+    table := PUInt64(e and PHYS_ADDR_MASK);
+  end;
+  IsUserPageAccess := True;
 end;
 
 end.

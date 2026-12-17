@@ -257,7 +257,7 @@ begin
     { 8: non-blocking receive into a user Message }
     8:
       begin
-        if (Ctx_GetArg(ctx, 1) = 0) or (not UserPtrOk(Ctx_GetArg(ctx, 1))) then
+        if (Ctx_GetArg(ctx, 1) = 0) or (not IsUserRange(Ctx_GetArg(ctx, 1), 24, True)) then
           Ctx_SetRet(ctx, 0)
         else
         begin
@@ -281,7 +281,7 @@ begin
       begin
         targetId := Cardinal(Ctx_GetArg(ctx, 1));
         outPtr := Ctx_GetArg(ctx, 2);
-        if (not UserPtrOk(outPtr)) or (targetId >= Cardinal(Sched_GetThreadCount)) then
+        if (not IsUserRange(outPtr, 55, True)) or (targetId >= Cardinal(Sched_GetThreadCount)) then
           Ctx_SetRet(ctx, 0)
         else
         begin
@@ -320,7 +320,8 @@ begin
     { 14: PID by name }
     14:
       begin
-        if not UserPtrOk(Ctx_GetArg(ctx, 1)) then
+        { Names are at most 16 bytes; 64 characters is generous. }
+        if not IsUserString(Ctx_GetArg(ctx, 1), 64) then
           Ctx_SetRet(ctx, QWord(-1))
         else
         begin
@@ -378,7 +379,7 @@ begin
     { 90: UID of a thread }
     90:
       begin
-        pidArg := Ctx_GetArg(ctx, 0);
+        pidArg := Ctx_GetArg(ctx, 1);
         if Cardinal(pidArg) < Cardinal(Sched_GetThreadCount) then
           Ctx_SetRet(ctx, Sched_GetThreadUID(Integer(Cardinal(pidArg))))
         else
@@ -386,12 +387,12 @@ begin
       end;
 
     { 91: set UID (traps untrusted callers) }
-    91: Ctx_SetRet(ctx, Disp_SetUID(id, Cardinal(Ctx_GetArg(ctx, 0))));
+    91: Ctx_SetRet(ctx, Disp_SetUID(id, Cardinal(Ctx_GetArg(ctx, 1))));
 
     { 92: GID of a thread }
     92:
       begin
-        pidArg := Ctx_GetArg(ctx, 0);
+        pidArg := Ctx_GetArg(ctx, 1);
         if Cardinal(pidArg) < Cardinal(Sched_GetThreadCount) then
           Ctx_SetRet(ctx, Sched_GetThreadGID(Integer(Cardinal(pidArg))))
         else
@@ -399,7 +400,7 @@ begin
       end;
 
     { 93: set GID }
-    93: Ctx_SetRet(ctx, Disp_SetGID(id, Cardinal(Ctx_GetArg(ctx, 0))));
+    93: Ctx_SetRet(ctx, Disp_SetGID(id, Cardinal(Ctx_GetArg(ctx, 1))));
 
     { 94: sudo }
     94: Sudo_Handle(id, ctx);
@@ -456,7 +457,7 @@ begin
       end;
 
     { 101: shared-memory pipeline to another process; the second result,
-      the address in the target's space, comes back in RBX. }
+      the address in the target's space, is the second result. }
     101:
       begin
         targetPid := Cardinal(Ctx_GetArg(ctx, 1));

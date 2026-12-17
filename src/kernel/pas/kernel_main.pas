@@ -13,7 +13,7 @@
     1  console and serial, so there is somewhere to complain
     2  memory: PMM bitmap from the UEFI map, paging, heap, shadow buffer
     3  interrupts: GDT/TSS, IDT, remap the legacy PIC, purge PCI bus-master DMA
-    4  scheduler core: PIT, IPC, PRNG, vDSO, strands, scheduler; interrupts on
+    4  scheduler core: PIT, IPC, PRNG, strands, scheduler; interrupts on
     5  platform authenticity gate
     6  ring-3 daemons: ACPI, then (once the APICs are known) SMP and IOAPIC,
        then ATA, FAT16 and MOUSE; wait for their IPC handshakes; start login

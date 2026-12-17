@@ -111,6 +111,7 @@ procedure App_SetGID(gid: Cardinal);
   kernel wrote 55 bytes over an 8-byte pointer on the caller's stack and
   top.exe died with a GPF on return. }
 function  App_GetProcessInfo(tid: Cardinal; var info: Pointer): LongInt;
+function  App_GetProcessInfoRaw(tid: Cardinal; buf: Pointer): LongInt;
 procedure App_Clear(color: Cardinal);
 procedure App_Sleep(ms: QWord);
 function  App_GetUptime: QWord;
@@ -167,7 +168,6 @@ implementation
 function Sys(n, a1, a2, a3, a4: QWord): QWord; cdecl; external name 'uapi_sys';
 function Sys2(n, a1, a2, a3: QWord; out2: PQWord): QWord; cdecl; external name 'uapi_sys2';
 { Syscall whose argument is read from argument 0 (x0). }
-function Sys0(n, a0: QWord): QWord; cdecl; external name 'uapi_sys0';
 
 { --- Record layouts, implementation only (see the note in the interface) ---
   These mirror the kernel's C# originals byte for byte. TMessage is 24 bytes
@@ -283,13 +283,13 @@ function  S_ReceiveIPC(m: Pointer): LongInt; cdecl; begin S_ReceiveIPC := LongIn
 function  S_GetSharedMem: QWord; cdecl;             begin S_GetSharedMem := Sys(99, 0, 0, 0, 0); end;
 function  S_GetChar: Word; cdecl;                   begin S_GetChar := Word(Sys(4, 0, 0, 0, 0)); end;
 procedure S_RunCmd(n: PWord; a: QWord); cdecl;      begin Sys(88, QWord(n), a, 0, 0); end;
-function  S_GetThreadUID(tid: Cardinal): Cardinal; cdecl; begin S_GetThreadUID := Cardinal(Sys0(90, tid)); end;
-procedure S_SetUID(u: Cardinal); cdecl;             begin Sys0(91, u); end;
+function  S_GetThreadUID(tid: Cardinal): Cardinal; cdecl; begin S_GetThreadUID := Cardinal(Sys(90, tid, 0, 0, 0)); end;
+procedure S_SetUID(u: Cardinal); cdecl;             begin Sys(91, u, 0, 0, 0); end;
 function  S_GetUID: Cardinal; cdecl;                begin S_GetUID := Cardinal(Sys(89, 0, 0, 0, 0)); end;
 procedure S_Yield; cdecl;                           begin Sys(98, 0, 0, 0, 0); end;
 procedure S_WaitIPC; cdecl;                         begin Sys(100, 0, 0, 0, 0); end;
-function  S_GetThreadGID(tid: Cardinal): Cardinal; cdecl; begin S_GetThreadGID := Cardinal(Sys0(92, tid)); end;
-procedure S_SetGID(g: Cardinal); cdecl;             begin Sys0(93, g); end;
+function  S_GetThreadGID(tid: Cardinal): Cardinal; cdecl; begin S_GetThreadGID := Cardinal(Sys(92, tid, 0, 0, 0)); end;
+procedure S_SetGID(g: Cardinal); cdecl;             begin Sys(93, g, 0, 0, 0); end;
 function  S_GetProcessInfo(t: Cardinal; buf: Pointer): LongInt; cdecl;
 begin S_GetProcessInfo := LongInt(Sys(10, t, QWord(buf), 0, 0)); end;
 procedure S_Clear(c: Cardinal); cdecl;              begin Sys(3, c, 0, 0, 0); end;
@@ -360,6 +360,7 @@ function  App_ReceiveIPC(msg: Pointer): LongInt;     begin App_ReceiveIPC := S_R
 function  App_GetSharedMem: QWord;                   begin App_GetSharedMem := S_GetSharedMem; end;
 function  App_GetChar: Word;                         begin App_GetChar := S_GetChar; end;
 procedure App_RunCmd(name: PWord; arg: QWord);       begin S_RunCmd(name, arg); end;
+function  App_GetProcessInfoRaw(tid: Cardinal; buf: Pointer): LongInt; begin App_GetProcessInfoRaw := S_GetProcessInfo(tid, buf); end;
 function  App_GetThreadUID(targetTid: Cardinal): Cardinal; begin App_GetThreadUID := S_GetThreadUID(targetTid); end;
 procedure App_SetUID(uid: Cardinal);                 begin S_SetUID(uid); end;
 function  App_GetUID: Cardinal;                      begin App_GetUID := S_GetUID; end;

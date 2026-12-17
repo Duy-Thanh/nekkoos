@@ -286,7 +286,8 @@ begin
   pdIndex   := (virtAddr shr 21) and $1FF;
   ptIndex   := (virtAddr shr 12) and $1FF;
 
-  { Walk down, allocating and validating each level. }
+  { Walk down, allocating and validating each level. Intermediate entries never
+    get the leaf's NX bit: it would apply to everything below them. }
   if (pml4Arr[pml4Index] and ENTRY_PRESENT) = 0 then
   begin
     newTable := AllocateTable;
@@ -295,7 +296,7 @@ begin
       Spinlock_ReleaseSafe_Pas(@Vmm_Lock, irq);
       Exit;
     end;
-    pml4Arr[pml4Index] := QWord(newTable) or flags or ENTRY_TABLE;
+    pml4Arr[pml4Index] := QWord(newTable) or (flags and $FFF) or ENTRY_TABLE;
   end;
 
   pdpt := EntryToPtr(pml4Arr[pml4Index]);
@@ -313,7 +314,7 @@ begin
       Spinlock_ReleaseSafe_Pas(@Vmm_Lock, irq);
       Exit;
     end;
-    PQWord(pdpt)[pdptIndex] := QWord(newTable) or flags or ENTRY_TABLE;
+    PQWord(pdpt)[pdptIndex] := QWord(newTable) or (flags and $FFF) or ENTRY_TABLE;
   end;
 
   pd := EntryToPtr(PQWord(pdpt)[pdptIndex]);
@@ -331,7 +332,7 @@ begin
       Spinlock_ReleaseSafe_Pas(@Vmm_Lock, irq);
       Exit;
     end;
-    PQWord(pd)[pdIndex] := QWord(newTable) or flags or ENTRY_TABLE;
+    PQWord(pd)[pdIndex] := QWord(newTable) or (flags and $FFF) or ENTRY_TABLE;
   end;
 
   pt := EntryToPtr(PQWord(pd)[pdIndex]);
@@ -495,7 +496,7 @@ begin
                 if ((entry1 and ENTRY_PRESENT) <> 0) and
                    ((entry1 and ENTRY_USER) <> 0) then
                 begin
-                  physPage := entry1 and (not QWord($FFF));
+                  physPage := entry1 and PHYS_ADDR_MASK;   { drop flags and NX }
                   if (physPage = 0) or (physPage >= PhysLimit) then Continue;
                   { Frames are reference counted (pmm): this drops our share, and
                     reserved memory (device pages, kernel image) is left alone. }

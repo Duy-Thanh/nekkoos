@@ -27,7 +27,7 @@ unit fpc_runtime;
 interface
 
 { ========================================================================
-  PE CONSTANTS — used by pe_loader.pas for header parsing
+  PE CONSTANTS
   All offsets are relative to the NT headers start (PE signature position).
   ======================================================================== }
 const
@@ -68,9 +68,6 @@ const
   { Security limits }
   MAX_PE_SECTIONS: Cardinal = 96;
   MAX_PE_PAGES: UInt64 = 131072; { 512 MB }
-
-  { KASLR magic signature }
-  KASLR_MAGIC_SIGNATURE: UInt64 = $1337BEEFCAFE8BAD;
 
   { ========================================================================
     AML / ACPI CONSTANTS — used by acpi_parse.pas
