@@ -1,6 +1,6 @@
 # Kế hoạch đại tu: microkernel thật và bỏ PE
 
-Trạng thái: **G0, G1, G2 đã xong** (2026-12-16, x86_64; ARM64 chưa build lại). G3 trở đi chưa làm.
+Trạng thái: **G0, G1, G2 và G3a (app sang ELF) đã xong** (2026-12-17, x86_64; ARM64 chưa build lại). G3b trở đi chưa làm.
 Cả ba quyết định ở §5 đã được chấp thuận: ELF, capability, ARM64 được phép lệch.
 §1 mô tả hiện trạng **trước** G0/G1/G2.
 
@@ -99,6 +99,10 @@ Mỗi giai đoạn kết thúc ở trạng thái boot được, `make test` và 
 **G3. Chuyển sang ELF**
 - App trước (đã có `elf_loader`; thêm quyền theo segment), sau đó kernel và bootloader.
 - Đổi `Hardware.asm` sang SysV. Xoá `pe_loader` và `strip_coff_relocs.py`.
+
+Kết quả G3a (app): mọi app là ELF64 tĩnh, link bằng `ld.lld` với `src/user/x86_64/crt0.asm`; `pe_loader` đã xoá.
+Còn G3b: kernel và bootloader. Lộ ra khi làm, **chưa sửa**: `cd ..` từ thư mục con không lên được thư mục cha
+(có từ trước G3).
 
 **G4. Cơ chế mà server cần**
 - IPC đồng bộ call/reply, người gửi do kernel xác nhận, chia sẻ bộ nhớ qua cấp quyền.

@@ -27,7 +27,7 @@ unit fpc_runtime;
 interface
 
 { ========================================================================
-  PE CONSTANTS — used by pe_loader.pas for header parsing
+  PE CONSTANTS
   All offsets are relative to the NT headers start (PE signature position).
   ======================================================================== }
 const

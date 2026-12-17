@@ -190,7 +190,6 @@ function Hal_HasPortIo: Boolean;
 function Hal_ElfMachine: Word;
 
 { PE Machine value of this architecture's PE programs, or 0 when it runs none. }
-function Hal_PeMachine: Word;
 
 { Lowest virtual address user mappings may use; below it the kernel owns the
   address space. }
@@ -860,11 +859,6 @@ end;
 function Hal_UserVaMax: QWord;
 begin
   Hal_UserVaMax := QWord($0000800000000000);
-end;
-
-function Hal_PeMachine: Word;
-begin
-  Hal_PeMachine := 0;   { no PE programs on this architecture }
 end;
 
 function Hal_ElfMachine: Word;

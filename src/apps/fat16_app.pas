@@ -2082,6 +2082,20 @@ begin
       FindEntry(privateName, @cluster, @fileSize, @attr, @ownerUID, @ownerGID,
                 @perms, sectorBuf, fatBuf, formattedName);
 
+      { The system programs live in the root directory, which is the only
+        search path there is: a program not found in the working directory is
+        looked up there. The permission check below still applies. }
+      if (cluster = 0) and (fileSize = 0) and (CurrentDirCluster <> 0) and
+         (formattedName[8] = Ord('E')) and (formattedName[9] = Ord('X')) and
+         (formattedName[10] = Ord('E')) then
+      begin
+        cdCluster := CurrentDirCluster;
+        CurrentDirCluster := 0;
+        FindEntry(privateName, @cluster, @fileSize, @attr, @ownerUID, @ownerGID,
+                  @perms, sectorBuf, fatBuf, formattedName);
+        CurrentDirCluster := cdCluster;
+      end;
+
       { Every file type goes through the same check now. Previously .EXE
         files skipped it entirely, letting an ordinary user read a
         restricted root-owned binary. }

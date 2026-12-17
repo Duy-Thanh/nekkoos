@@ -6,8 +6,7 @@
   =========================================================================
   MODULE: elf_loader - load a static ELF64 executable as a user process.
 
-  The counterpart of pe_loader for architectures whose user programs are ELF
-  (ARM64). The image is untrusted: every header field is bounds-checked
+  The image is untrusted: every header field is bounds-checked
   against the buffer, segments must lie in user address space
   (>= Hal_UserVaMin, canonical), and each is copied page by page into freshly
   allocated frames mapped through arch_hal.
@@ -23,7 +22,7 @@ unit elf_loader;
 interface
 
 { Parse and load `image` (size bytes) and start it as a user thread named
-  `name` (UTF-16). Flags as for PELoader_LoadAndRun. Returns the thread id, or
+  `name` (UTF-16). forceRoot gives the thread UID 0. Returns the thread id, or
   -1 when the image is rejected or memory runs out; nothing is left allocated
   on failure. }
 function ElfLoader_Spawn(image: PByte; size: QWord; runInBackground, isJailed,

@@ -77,7 +77,7 @@ nasm -f bin src/arch/x86_64/smp_x86.asm -o smp.bin
 #   /dll /noentry     no DllMain: KernelMain is the only way in
 #   /dynamicbase ...  ASLR-capable, NX (what the bootloader expects of a relocatable image)
 #   /export:KernelMain   the symbol boot.pas searches the export table for
-KERNEL_OBJS="build/libc.o build/prng.o build/kerncrypto.o build/pmm.o build/heap.o build/fat16_kernel.o build/strandscheduler.o build/ipc.o build/terminal.o build/arch_interface.o build/interrupt_impl.o build/timer_impl.o build/platform_impl.o build/rtc.o build/fat16.o build/fpc_runtime.o build/pe_loader.o build/elf_loader.o build/program_loader.o build/syscall_security.o build/memmap_scan.o build/scheduler_dispatch.o build/passwd_parser.o build/internal_shell.o build/spinlock.o build/sudo_dispatch.o build/syscall_core.o build/syscall_dispatch.o build/kernel_main.o build/kernel_core.o build/scheduler.o build/ipc_kernel.o build/ata_kernel.o build/power.o build/console.o build/input_drv.o build/pci.o build/kstring.o build/kstate.o build/io.o build/serial.o build/gdt.o build/idt.o build/vmm.o build/pic.o build/pit.o build/apic.o build/ioapic.o build/platform_bootstrap.o build/interrupt_handlers.o build/smp.o build/arch_hal.o build/syscall_impl.o build/hardware_checks.o"
+KERNEL_OBJS="build/libc.o build/prng.o build/kerncrypto.o build/pmm.o build/heap.o build/fat16_kernel.o build/strandscheduler.o build/ipc.o build/terminal.o build/arch_interface.o build/interrupt_impl.o build/timer_impl.o build/platform_impl.o build/rtc.o build/fat16.o build/fpc_runtime.o build/elf_loader.o build/program_loader.o build/syscall_security.o build/memmap_scan.o build/scheduler_dispatch.o build/passwd_parser.o build/internal_shell.o build/spinlock.o build/sudo_dispatch.o build/syscall_core.o build/syscall_dispatch.o build/kernel_main.o build/kernel_core.o build/scheduler.o build/ipc_kernel.o build/ata_kernel.o build/power.o build/console.o build/input_drv.o build/pci.o build/kstring.o build/kstate.o build/io.o build/serial.o build/gdt.o build/idt.o build/vmm.o build/pic.o build/pit.o build/apic.o build/ioapic.o build/platform_bootstrap.o build/interrupt_handlers.o build/smp.o build/arch_hal.o build/syscall_impl.o build/hardware_checks.o"
 "$LLD" /dll /noentry /subsystem:console /out:Kernel.exe /Brepro \
     /incremental:no /opt:ref /dynamicbase /highentropyva /nxcompat /largeaddressaware \
     /export:KernelMain Hardware.obj $KERNEL_OBJS
@@ -96,45 +96,41 @@ KERNEL_OBJS="build/libc.o build/prng.o build/kerncrypto.o build/pmm.o build/heap
 # explorer is Pascal - see LINK_APP below.
 
 # =========================================================================
-# [PURE PASCALL APPS] Liên kết app Ring-3 bằng lld. App gọi kernel bằng
-# INT 0x80 (app_api.pas), không cần địa chỉ nào của kernel.
-#
-# PELoader tìm entry point bằng cách tra tên 'AppMain' trong PE EXPORT
-# DIRECTORY (FindAppMainExport_Pas) - nó KHÔNG đọc AddressOfEntryPoint trong
-# optional header. Nên -export:AppMain là bắt buộc; chỉ có -entry thì image
-# vẫn chạy được ngoài đời nhưng loader sẽ báo "Entry point not found".
-#
-# -subsystem:console: kernel nạp app như một PE bình thường, không phải UEFI
-# image, nên subsystem phải khác efi_application.
+# Ring-3 programs: static ELF64, linked at the bottom of the user window by
+# ld.lld with their own _start (src/user/x86_64/crt0.asm). They reach the
+# kernel with INT 0x80 only, so they share no ABI with it. Segments are
+# page-separated so elf_loader can give each one its own permissions. The
+# .exe names are what the kernel and shell look up on disk.
 # =========================================================================
-echo "[*] Linking Pascal apps with lld..."
+echo "[*] Linking user programs with ld.lld..."
+LD_ELF="${LD_ELF:-ld.lld}"
+command -v "$LD_ELF" >/dev/null || { echo "[!] $LD_ELF not found (install the lld package)"; exit 1; }
+nasm -f elf64 src/user/x86_64/crt0.asm -o build/user/crt0.o
 link_app() {
     local out="$1"; shift
-    "$LLD" \
-        -subsystem:console \
-        -entry:AppMain \
-        -export:AppMain \
-        -out:"$out" \
-        "$@"
+    "$LD_ELF" -static -nostdlib --build-id=none -e _start \
+        --image-base=0x400000000000 -z max-page-size=4096 \
+        -z separate-loadable-segments -z norelro -z noexecstack \
+        --gc-sections -s -o "$out" build/user/crt0.o "$@"
 }
-link_app Mouse.exe   build/mouse_app.o   build/app_api.o
-link_app Shell.exe   build/shell_app.o   build/app_api.o build/libc.o build/kstring.o
+link_app Mouse.exe   build/user/mouse_app.o   build/user/app_api.o
+link_app Shell.exe   build/user/shell_app.o   build/user/app_api.o build/user/libc.o build/user/kstring.o
 # kerncrypto replaces Login.cs's SHA256 shim: login_app calls
 # SHA256_Compute_Pas / HexToBytes / BytesToHex / ConstantTimeEq directly.
-link_app SysLogon.exe build/login_app.o   build/app_api.o build/libc.o build/kstring.o build/kerncrypto.o
+link_app SysLogon.exe build/user/login_app.o   build/user/app_api.o build/user/libc.o build/user/kstring.o build/user/kerncrypto.o
 # The storage daemons. kstring.o is required throughout for the W() UTF-16
 # literal helper; fat16_app additionally needs the kernel-side fat16 unit.
-link_app ATA.exe   build/ata_app.o   build/app_api.o build/kstring.o
-link_app FAT16.exe build/fat16_app.o build/app_api.o build/libc.o build/fat16.o build/kstring.o
+link_app ATA.exe   build/user/ata_app.o   build/user/app_api.o build/user/kstring.o
+link_app FAT16.exe build/user/fat16_app.o build/user/app_api.o build/user/libc.o build/user/fat16.o build/user/kstring.o
 # GUI and utility apps. stresstest needs no asm obj: the loop is ordinary
 # Pascal and the only inline asm left is the deliberate fault injection.
-link_app top.exe       build/top_app.o       build/app_api.o build/libc.o
-link_app dsrv.exe      build/dsrv_app.o      build/app_api.o build/libc.o
-link_app explorer.exe  build/explorer_app.o  build/app_api.o build/libc.o
-link_app memtest.exe   build/memtest_app.o   build/app_api.o build/kstring.o
-link_app isotest.exe   build/isotest_app.o   build/app_api.o build/kstring.o
-link_app stresstest.exe build/stress_app.o  build/app_api.o build/libc.o
-link_app acpi.exe       build/acpi_app.o      build/app_api.o build/kstring.o build/acpi_parse.o build/fpc_runtime.o
+link_app top.exe       build/user/top_app.o       build/user/app_api.o build/user/libc.o
+link_app dsrv.exe      build/user/dsrv_app.o      build/user/app_api.o build/user/libc.o
+link_app explorer.exe  build/user/explorer_app.o  build/user/app_api.o build/user/libc.o
+link_app memtest.exe   build/user/memtest_app.o   build/user/app_api.o build/user/kstring.o
+link_app isotest.exe   build/user/isotest_app.o   build/user/app_api.o build/user/kstring.o
+link_app stresstest.exe build/user/stress_app.o  build/user/app_api.o build/user/libc.o
+link_app acpi.exe       build/user/acpi_app.o      build/user/app_api.o build/user/kstring.o build/user/acpi_parse.o build/user/fpc_runtime.o
 
 echo "[*] Waiting for FS to flush..."
 sync

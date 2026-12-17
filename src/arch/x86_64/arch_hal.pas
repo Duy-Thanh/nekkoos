@@ -6,7 +6,7 @@
   =========================================================================
   MODULE: arch_hal - the platform contract the generic kernel codes against.
 
-  Generic kernel units (scheduler, pe_loader, power, kernel_main, ...) must
+  Generic kernel units (scheduler, elf_loader, power, kernel_main, ...) must
   not name apic, gdt, vmm or any other architecture unit. They `uses arch_hal`
   and call Hal_* only. Each architecture supplies its own unit called
   `arch_hal` with the SAME interface section (src/arch/<arch>/arch_hal.pas);
@@ -191,7 +191,6 @@ function Hal_HasPortIo: Boolean;
 function Hal_ElfMachine: Word;
 
 { PE Machine value of this architecture's PE programs, or 0 when it runs none. }
-function Hal_PeMachine: Word;
 
 { Lowest virtual address user mappings may use; below it the kernel owns the
   address space. }
@@ -541,11 +540,6 @@ end;
 function Hal_UserVaMax: QWord;
 begin
   Hal_UserVaMax := QWord($0000800000000000);
-end;
-
-function Hal_PeMachine: Word;
-begin
-  Hal_PeMachine := $8664;   { IMAGE_FILE_MACHINE_AMD64 }
 end;
 
 function Hal_ElfMachine: Word;

@@ -229,23 +229,23 @@ end;
 
 { ── The trap ─────────────────────────────────────────────────────────────── }
 
-{ Arrives as Win64: nr=RCX, a1=RDX, a2=R8, a3=R9, a4=[RSP+40]. }
+{ Arrives as SysV: nr=RDI, a1=RSI, a2=RDX, a3=RCX, a4=R8. }
 function Sys(nr, a1, a2, a3, a4: QWord): QWord; cdecl; assembler; nostackframe;
 asm
-  mov rax, rcx
-  mov rcx, rdx
-  mov rdx, r8
-  mov r8, r9
-  mov r9, [rsp+40]
+  mov r9, r8
+  mov r8, rcx
+  mov rcx, rsi
+  mov rax, rdi
   int $80
 end;
 
-{ For calls with a second result (in RDX), stored through `second`. }
+{ For calls with a second result (in RDX), stored through `second`. The kernel
+  preserves every other register, so R9 survives the trap. }
 function SysPair(nr, a1, a2: QWord; second: PQWord): QWord; cdecl; assembler; nostackframe;
 asm
-  mov rax, rcx
-  mov rcx, rdx
-  mov rdx, r8
+  mov r9, rcx
+  mov rax, rdi
+  mov rcx, rsi
   int $80
   mov [r9], rdx
 end;
@@ -364,40 +364,40 @@ begin App_FreeMem := Sys(103, addr, pages, 0, 0); end;
 procedure App_RedirectTerminal(newFb: QWord; w, h, scanLine: Cardinal);
 begin Sys(52, newFb, w, h, scanLine); end;
 
-{ ── Port I/O (Win64: port in CX, value in EDX) ───────────────────────────── }
+{ ── Port I/O (SysV: port in DI, value in ESI) ──────────────────────────────── }
 
 function App_InByte(port: Word): Word; assembler; nostackframe;
 asm
-  mov dx, cx
+  mov dx, di
   xor eax, eax
   in al, dx
 end;
 
 procedure App_OutByte(port: Word; value: Word); assembler; nostackframe;
 asm
-  mov eax, edx
-  mov dx, cx
+  mov eax, esi
+  mov dx, di
   out dx, al
 end;
 
 function App_InWord(port: Word): Word; assembler; nostackframe;
 asm
-  mov dx, cx
+  mov dx, di
   xor eax, eax
   in ax, dx
 end;
 
 procedure App_OutWord(port: Word; value: Word); assembler; nostackframe;
 asm
-  mov eax, edx
-  mov dx, cx
+  mov eax, esi
+  mov dx, di
   out dx, ax
 end;
 
 procedure App_OutDword(port: Word; value: Cardinal); assembler; nostackframe;
 asm
-  mov eax, edx
-  mov dx, cx
+  mov eax, esi
+  mov dx, di
   out dx, eax
 end;
 

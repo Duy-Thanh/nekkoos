@@ -29,14 +29,14 @@ make test        # smoke + extra + hwcheck
 |---|---|---|
 | `efi/boot/bootx64.efi` | `src/boot/boot.pas` + `boot_io.asm` | `lld-link -subsystem:efi_application -entry:NekkoBoot` |
 | `Kernel.exe` (PE DLL, export `KernelMain`) | toàn bộ unit kernel + arch + drivers + `Hardware.asm` | `lld-link /dll /noentry /export:KernelMain /dynamicbase ...` |
-| `*.exe` Ring-3 (export `AppMain`) | `src/apps/*_app.pas` + `app_api.pas` | `lld-link -entry:AppMain -export:AppMain` |
+| `*.exe` Ring-3 (**ELF64** dù đuôi `.exe`) | `src/apps/*_app.pas` + `app_api.pas` + `src/user/x86_64/crt0.asm` | `compile_user.sh` (`-Tlinux`, ABI SysV), `ld.lld -e _start` |
 
 ### Cấu trúc thư mục
 ```
 src/
   boot/            # boot.pas (UEFI bootloader), boot_io.asm
   kernel/pas/      # kernel generic: scheduler, ipc_kernel, heap, pmm, fat16_kernel, ata_kernel,
-                   #   syscall_dispatch, kernel_main, console, sudo_dispatch, internal_shell, pe_loader ...
+                   #   syscall_dispatch, kernel_main, console, sudo_dispatch, internal_shell, elf_loader ...
   arch/
     arch_interface.pas   # Pascal khai báo Arch_* primitives (implement trong Hardware.asm)
     hal/                 # interface HAL (arch-agnostic): interrupt, mmu, platform, timer
@@ -143,7 +143,7 @@ Con trỏ hàm do firmware/asm cấp đọc ra rồi ép sang kiểu thủ tục
 | Heap.cs / IPC.cs / PMM.cs | `heap.pas` / `ipc_kernel.pas` (+`ipc.pas`) / `pmm.pas` |
 | Power.cs / PCI.cs | `drivers/power.pas` / `drivers/pci.pas` |
 | KeyboardDriver.cs / MouseDriver.cs | `drivers/input_drv.pas` |
-| Sudo.cs / InternalShell.cs / PELoader.cs | `sudo_dispatch.pas` / `internal_shell.pas` / `pe_loader.pas` |
+| Sudo.cs / InternalShell.cs / PELoader.cs | `sudo_dispatch.pas` / `internal_shell.pas` / `elf_loader.pas` |
 | Boot.cs | `boot/boot.pas` |
 | acpi.cs / API.cs | `apps/acpi_app.pas` / `apps/app_api.pas` |
 
@@ -174,7 +174,7 @@ lõi (`Hal_CurrentCoreId`), address space dạng handle mờ (`Hal_CreateUserAdd
 stack vào kernel (`Hal_SetKernelStack`), các pha boot (`Hal_InitMemory`, `Hal_InitInterrupts`, `Hal_StartTimer`, `Hal_StartSecondaryCores`...),
 thời gian (`Hal_Ticks`, `Hal_MsToTicks`), `Hal_FreezeOtherCores`.
 
-Đã chuyển sang `arch_hal`: `scheduler`, `pe_loader`, `power`, `kernel_main`. Còn là phần "kiến trúc cung cấp" theo thiết kế
+Đã chuyển sang `arch_hal`: `scheduler`, `elf_loader`, `power`, `kernel_main`. Còn là phần "kiến trúc cung cấp" theo thiết kế
 (không phải vi phạm): `syscall_impl` (thân syscall phụ thuộc phần cứng + `Ctx_*` truy cập thanh ghi), `interrupt_handlers`, `smp`,
 `hardware_checks`, và các driver legacy x86 (`input_drv`, `pci`). `Ctx_*` (truy cập thanh ghi syscall) đã nằm trong `arch_hal`; thân syscall generic (print, uid/gid, heap, shared memory, khoá ATA) nằm ở `kernel/pas/syscall_core.pas` và chỉ dùng `Hal_*` (`Hal_MapPageIn`, `Hal_CurrentAddressSpace`, `Hal_AddressSpaceValid`, `Hal_ActivateAddressSpace`); `syscall_impl` chỉ giữ phần chạm phần cứng (bàn phím, MapPhys, framebuffer, cổng I/O).
 
@@ -293,7 +293,7 @@ User app → INT/SYSCALL → IsrSyscall (NASM)
 | `build.sh` (`KERNEL_OBJS`) | `lld: error: undefined symbol: ...` |
 
 `compile_pascal.sh` có 3 danh sách: `PASCAL_MODULES` (kernel generic + drivers), `ARCH_X86_64_MODULES`
-(`src/arch/x86_64/<mod>.pas`) và `APP_MODULES`. Hàm `mod_src` ánh xạ tên → đường dẫn cho `PASCAL_MODULES`
+(`src/arch/x86_64/<mod>.pas`). App Ring-3 nằm trong vòng lặp của `compile_user.sh`. Hàm `mod_src` ánh xạ tên → đường dẫn cho `PASCAL_MODULES`
 (`src/drivers/*` cần được liệt kê ở đó). `compile_boot.sh` lo riêng `boot.pas`.
 
 ### 5.2 Thêm Pascal module mới
@@ -637,8 +637,10 @@ hồi quy thật (xem §15 — lỗi LVT timer one-shot và lỗi idle-loop nu�
 bflat đã bị loại bỏ hoàn toàn (§1). Các mục dưới đây mô tả **hành vi của hệ thống**, không phải của bflat; tên file C#
 (`Kernel.cs`, `Syscall.cs`, `Thread.cs`...) trong đó nay là các file Pascal ở bảng §3.0.
 
-**Công thức link app (xem `build.sh`):** `lld-link -subsystem:console -entry:AppMain -export:AppMain -out:APP.exe build/APP_app.o build/app_api.o ...`
-`-export:AppMain` là bắt buộc: `pe_loader.pas` tra tên `AppMain` trong PE **export directory**, không đọc `AddressOfEntryPoint`.
+**App Ring-3 (xem `compile_user.sh` và `link_app` trong `build.sh`):** object ELF nằm ở `build/user/`, link tĩnh tại
+`0x400000000000`, mỗi segment một trang riêng để `elf_loader` đặt quyền. Không link RTL Linux: cần tới RTL là lỗi link.
+Inline asm trong app theo **SysV** (đối số ở RDI, RSI, ...), còn trong kernel vẫn là Win64.
+
 ### 12.1b Wrapper syscall
 
 Trước khi thêm wrapper, **đọc case tương ứng trong `syscall_dispatch.pas`** để biết kernel đọc đối số nào;
