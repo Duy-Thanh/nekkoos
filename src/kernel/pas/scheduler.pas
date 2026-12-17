@@ -124,6 +124,8 @@ function  Sched_GetThreadReply(index: Integer): QWord;
 procedure Sched_SetThreadReply(index: Integer; v: QWord);
 function  Sched_GetThreadCaps(index: Integer): QWord;
 procedure Sched_SetThreadCaps(index: Integer; v: QWord);
+function  Sched_GetThreadElevated(index: Integer): Byte;
+procedure Sched_SetThreadElevated(index: Integer; v: Byte);
 procedure Sched_TerminateTask(id: Integer);
 procedure Sched_TerminateCurrentTask;
 
@@ -212,7 +214,7 @@ type
                                3 being created, 4 zombie }
     IsJailed:       Byte;
     IsPhantomDead:  Byte;
-    Padding1:       Byte;
+    Elevated:       Byte;    { 1 while the auth server has raised this thread to root }
     ParentId:       Integer;
     ExecutingOnCore:Integer;
     WaitingOn:      Cardinal;   { 0, or (thread being called) + 1: blocked in IpcCall }
@@ -1278,6 +1280,18 @@ procedure Sched_SetThreadCaps(index: Integer; v: QWord);
 var t: PThread;
 begin
   if ThreadAt(index, t) then t^.Caps := v;
+end;
+
+function Sched_GetThreadElevated(index: Integer): Byte;
+var t: PThread;
+begin
+  if ThreadAt(index, t) then Result := t^.Elevated else Result := 0;
+end;
+
+procedure Sched_SetThreadElevated(index: Integer; v: Byte);
+var t: PThread;
+begin
+  if ThreadAt(index, t) then t^.Elevated := v;
 end;
 
 function Sched_GetThreadUID(index: Integer): Cardinal;

@@ -65,7 +65,6 @@ const
   APP_SLOT_OUT_DWORD             = 33;
   APP_SLOT_ACQUIRE_ATA_HW        = 34;
   APP_SLOT_RELEASE_ATA_HW        = 35;
-  APP_SLOT_SUDO_RUN              = 36;
   APP_SLOT_FREE_MEM              = 37;
 
   { TMessage and TProcessInfo are deliberately NOT exposed here. A record
@@ -95,10 +94,14 @@ procedure App_GrantPort(port: Word);
 function  App_ReceiveIPC(msg: Pointer): LongInt;
 function  App_GetSharedMem: QWord;
 function  App_GetChar: Word;
-procedure App_RunCmd(name: PWord; arg: QWord);
+function  App_SysInfo(kind: Cardinal): QWord;
+function  App_Spawn(name: PWord; background: Boolean): QWord;
+procedure App_Power(op: Cardinal);
+procedure App_Logout;
 function  App_GetThreadUID(targetTid: Cardinal): Cardinal;
 procedure App_SetUID(uid: Cardinal);
 function  App_GetUID: Cardinal;
+function  App_GetGID: Cardinal;
 procedure App_Yield;
 procedure App_WaitIPC;
 function  App_GetThreadGID(targetTid: Cardinal): Cardinal;
@@ -127,15 +130,16 @@ function  App_GetScreenInfo(out w, h, ppsl: QWord): LongInt;
   returns the caller's address in RAX and the TARGET's address in RBX. }
 function  App_CreateSharedBuffer(destPid: Cardinal; numPages: QWord;
   out targetVAddr: QWord): QWord;
-{ Run a command as another user. Args: appName, password, optional content
-  buffer and its length. Slot 36. }
 { Return `pages` pages of your own memory starting at `addr` (page aligned) to
   the system; result = pages actually released. Slot 37. }
 function  App_FreeMem(addr, pages: QWord): QWord;
 function  App_DropCaps(keep: QWord): QWord;
 function  App_Call(target, msgType, payload: QWord; reply: PQWord): QWord;
 function  App_Reply(client, value: QWord): QWord;
-function  App_SudoRun(appName, password: PWord; content: PByte; contentLen: QWord): QWord;
+{ Auth server only (CAP_AUTHORITY): raise thread `target` to root. Slot 112. }
+function  App_Elevate(target: QWord): QWord;
+{ Give the rights back after an elevation: (uid, gid, caps). Slot 113. }
+function  App_Unelevate(uid, gid, caps: QWord): QWord;
 { Syscall 52: point the kernel console at another framebuffer (root only).
   The kernel reads (framebuffer, width, height, scanline); the old wrapper took
   a thread id, which matched nothing. No app calls it yet. }
@@ -285,7 +289,6 @@ procedure S_GrantPort(p: Word); cdecl;              begin Sys(7, p, 0, 0, 0); en
 function  S_ReceiveIPC(m: Pointer): LongInt; cdecl; begin S_ReceiveIPC := LongInt(Sys(8, QWord(m), 0, 0, 0)); end;
 function  S_GetSharedMem: QWord; cdecl;             begin S_GetSharedMem := Sys(99, 0, 0, 0, 0); end;
 function  S_GetChar: Word; cdecl;                   begin S_GetChar := Word(Sys(4, 0, 0, 0, 0)); end;
-procedure S_RunCmd(n: PWord; a: QWord); cdecl;      begin Sys(88, QWord(n), a, 0, 0); end;
 function  S_GetThreadUID(tid: Cardinal): Cardinal; cdecl; begin S_GetThreadUID := Cardinal(Sys(90, tid, 0, 0, 0)); end;
 procedure S_SetUID(u: Cardinal); cdecl;             begin Sys(91, u, 0, 0, 0); end;
 function  S_GetUID: Cardinal; cdecl;                begin S_GetUID := Cardinal(Sys(89, 0, 0, 0, 0)); end;
@@ -316,8 +319,6 @@ procedure S_OutDword(port: Word; value: Cardinal); cdecl; begin end;
 procedure S_AcquireAtaHw; cdecl;                    begin Sys(60, 0, 0, 0, 0); end;
 procedure S_ReleaseAtaHw; cdecl;                    begin Sys(61, 0, 0, 0, 0); end;
 function  S_FreeMem(a, n: QWord): QWord; cdecl; begin S_FreeMem := Sys(103, a, n, 0, 0); end;
-function  S_SudoRun(a, p: PWord; c: PByte; n: QWord): QWord; cdecl;
-begin S_SudoRun := Sys(94, QWord(a), QWord(p), QWord(c), n); end;
 
 const
   SLOT_COUNT = 38;
@@ -330,7 +331,7 @@ begin
   Slots[APP_SLOT_SEND_IPC] := @S_SendIPC;           Slots[APP_SLOT_ALLOC_MEM] := @S_AllocMem;
   Slots[APP_SLOT_GRANT_PORT] := @S_GrantPort;       Slots[APP_SLOT_RECEIVE_IPC] := @S_ReceiveIPC;
   Slots[APP_SLOT_GET_SHARED_MEM] := @S_GetSharedMem; Slots[APP_SLOT_GET_CHAR] := @S_GetChar;
-  Slots[APP_SLOT_RUN_CMD] := @S_RunCmd;             Slots[APP_SLOT_GET_THREAD_UID] := @S_GetThreadUID;
+  Slots[APP_SLOT_GET_THREAD_UID] := @S_GetThreadUID;
   Slots[APP_SLOT_SET_UID] := @S_SetUID;             Slots[APP_SLOT_GET_UID] := @S_GetUID;
   Slots[APP_SLOT_YIELD] := @S_Yield;                Slots[APP_SLOT_WAIT_IPC] := @S_WaitIPC;
   Slots[APP_SLOT_GET_THREAD_GID] := @S_GetThreadGID; Slots[APP_SLOT_SET_GID] := @S_SetGID;
@@ -344,7 +345,6 @@ begin
   Slots[APP_SLOT_OUT_BYTE] := @S_OutByte;           Slots[APP_SLOT_IN_WORD] := @S_InWord;
   Slots[APP_SLOT_OUT_WORD] := @S_OutWord;           Slots[APP_SLOT_OUT_DWORD] := @S_OutDword;
   Slots[APP_SLOT_ACQUIRE_ATA_HW] := @S_AcquireAtaHw; Slots[APP_SLOT_RELEASE_ATA_HW] := @S_ReleaseAtaHw;
-  Slots[APP_SLOT_SUDO_RUN] := @S_SudoRun;
   Slots[APP_SLOT_FREE_MEM] := @S_FreeMem;
 end;
 
@@ -362,11 +362,15 @@ procedure App_GrantPort(port: Word);                 begin S_GrantPort(port); en
 function  App_ReceiveIPC(msg: Pointer): LongInt;     begin App_ReceiveIPC := S_ReceiveIPC(msg); end;
 function  App_GetSharedMem: QWord;                   begin App_GetSharedMem := S_GetSharedMem; end;
 function  App_GetChar: Word;                         begin App_GetChar := S_GetChar; end;
-procedure App_RunCmd(name: PWord; arg: QWord);       begin S_RunCmd(name, arg); end;
+function  App_SysInfo(kind: Cardinal): QWord;            begin App_SysInfo := Sys(108, kind, 0, 0, 0); end;
+function  App_Spawn(name: PWord; background: Boolean): QWord; begin App_Spawn := Sys(109, QWord(name), QWord(Ord(background)), 0, 0); end;
+procedure App_Power(op: Cardinal);                        begin Sys(110, op, 0, 0, 0); end;
+procedure App_Logout;                                     begin Sys(111, 0, 0, 0, 0); end;
 function  App_GetProcessInfoRaw(tid: Cardinal; buf: Pointer): LongInt; begin App_GetProcessInfoRaw := S_GetProcessInfo(tid, buf); end;
 function  App_GetThreadUID(targetTid: Cardinal): Cardinal; begin App_GetThreadUID := S_GetThreadUID(targetTid); end;
 procedure App_SetUID(uid: Cardinal);                 begin S_SetUID(uid); end;
 function  App_GetUID: Cardinal;                      begin App_GetUID := S_GetUID; end;
+function  App_GetGID: Cardinal;                      begin App_GetGID := Cardinal(Sys(92, $FFFFFFFF, 0, 0, 0)); end;
 procedure App_Yield;                                 begin S_Yield; end;
 procedure App_WaitIPC;                               begin S_WaitIPC; end;
 function  App_GetThreadGID(targetTid: Cardinal): Cardinal; begin App_GetThreadGID := S_GetThreadGID(targetTid); end;
@@ -395,8 +399,8 @@ begin
   targetVAddr := 0;
   App_CreateSharedBuffer := S_CreateSharedBuffer(destPid, numPages, @targetVAddr);
 end;
-function  App_SudoRun(appName, password: PWord; content: PByte; contentLen: QWord): QWord;
-begin App_SudoRun := S_SudoRun(appName, password, content, contentLen); end;
+function  App_Elevate(target: QWord): QWord; begin App_Elevate := Sys(112, target, 0, 0, 0); end;
+function  App_Unelevate(uid, gid, caps: QWord): QWord; begin App_Unelevate := Sys(113, uid, gid, caps, 0); end;
 function  App_FreeMem(addr, pages: QWord): QWord; begin App_FreeMem := S_FreeMem(addr, pages); end;
 function  App_DropCaps(keep: QWord): QWord; begin App_DropCaps := Sys(104, keep, 0, 0, 0); end;
 function  App_Call(target, msgType, payload: QWord; reply: PQWord): QWord;

@@ -139,6 +139,17 @@ def main():
         step_sudo(res, "sudo ls", "wrongpassword", r"Sorry, try again",
                   "sudo rejects a wrong password")
 
+        # logout ends the session (kernel respawns the login screen) and a new
+        # login works afterwards.
+        before_logout = st.read_serial_log().count("Username:")
+        st.type_text("logout\n")
+        back = st.wait_for(r"Username:", timeout=40, window=300) and \
+               st.read_serial_log().count("Username:") > before_logout
+        res.record("logout returns to the login screen", back)
+        if back:
+            time.sleep(4)
+            st.step_login(res)
+
         # The ACPI daemon (acpi_app.pas) is the only thing that can really reset
         # or power off the machine, so prove both by effect, not by log text.
         before = st.read_serial_log().count("Username:")

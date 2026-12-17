@@ -141,6 +141,13 @@ var
   SudoContent: array[0..CONTENT_CAP - 1] of Byte;
   WriteLineBuf: array[0..255] of Word;
 
+  { `sudo write`: content captured before authentication, consumed by the
+    write builtin once the shell is elevated. -1 = none. }
+  PreLen: Integer = -1;
+  { One-page buffer shared with the auth server, set up on first sudo. }
+  AuthBuf: PWord = nil;
+  AuthPid: LongInt = -1;
+
 { --------------------------------------------------------------------------
   Views onto the shared window. Offsets are fixed, so these are just typed
   pointers rather than a record.
@@ -169,11 +176,6 @@ begin
   addrOut := Pointer(tgt);
 end;
 
-function Sys_SudoRun(appName, password: PWord; content: PByte; contentLen: QWord): QWord;
-begin
-  Sys_SudoRun := App_SudoRun(appName, password, content, contentLen);
-end;
-
 { ShellPrint was a real function in Shell.cs only because the framebuffer
   branch was live; every call site already fell through to SyscallPrint. }
 procedure ShellPrint(msg: PWord); inline;
@@ -192,6 +194,31 @@ end;
 function StrStarts(a, b: PWord): Boolean; inline;
 begin
   StrStarts := libc.StrStartsWith(a, b) <> 0;
+end;
+
+const
+  {$IFDEF CPUAARCH64}
+  ArchName = 'ARM64';
+  {$ELSE}
+  ArchName = 'x86_64';
+  {$ENDIF}
+
+{ 0x + 16 hex digits, the way the kernel's builtins used to print numbers. }
+procedure PrintHex(v: QWord);
+var
+  buf: array[0..18] of Word;
+  i: Integer;
+  d: Word;
+begin
+  buf[0] := Ord('0');
+  buf[1] := Ord('x');
+  for i := 0 to 15 do
+  begin
+    d := Word((v shr ((15 - i) * 4)) and $F);
+    if d < 10 then buf[2 + i] := 48 + d else buf[2 + i] := 55 + d;
+  end;
+  buf[18] := 0;
+  ShellPrint(@buf[0]);
 end;
 
 procedure ClearBuffer(ptr: PByte; sizeBytes: Cardinal); inline;
@@ -344,9 +371,19 @@ begin
   StrCpyLimited(sharedNameBuf, fileName, 256);
   sharedNameBuf[255] := 0;
 
-  ShellPrint(W('[*] Enter content. End with a single ''.'' on its own line:'#10));
-
-  contentLen := CaptureWriteContent(@WriteContent[0], CONTENT_CAP);
+  if PreLen >= 0 then
+  begin
+    { captured by `sudo write` before the password was asked }
+    contentLen := PreLen;
+    PreLen := -1;
+    for i := 0 to contentLen - 1 do WriteContent[i] := SudoContent[i];
+    for i := 0 to contentLen - 1 do SudoContent[i] := 0;
+  end
+  else
+  begin
+    ShellPrint(W('[*] Enter content. End with a single ''.'' on its own line:'#10));
+    contentLen := CaptureWriteContent(@WriteContent[0], CONTENT_CAP);
+  end;
   payloadSize := Cardinal(contentLen);
 
   App_SendIPC(FAT16_PID, IPC_WRITE_REQ, QWord(payloadSize));
@@ -384,61 +421,84 @@ begin
   end;
 end;
 
-{ `sudo <app>` - re-authenticate, then let the kernel run the app with
-  forceRoot. The whole body lives in its own function in the C# original to
-  keep the two content captures in separate stack frames; with statics that
-  concern is gone, but the structure is kept so the flow still reads top-down. }
-procedure DoSudoCmd(appName: PWord);
+{ `sudo <command>`: ask the auth server (a Ring-3 daemon) to check the
+  password. On success the kernel has raised this thread to root; the caller
+  runs the command and then gives the rights back (App_Unelevate). Returns
+  True when elevated. }
+function DoSudoAuth(sub: PWord): Boolean;
 var
   isSudoWrite: Boolean;
-  sudoContentLen: Integer;
-  wpath: PWord;
   passBuf: array[0..63] of Word;
-  sudoResult: QWord;
   i: Integer;
+  r: QWord;
+  mine: QWord;
 begin
-  isSudoWrite := StrStartsWith(appName, W('write ')) <> 0;
-  sudoContentLen := 0;
+  DoSudoAuth := False;
+  isSudoWrite := StrStartsWith(sub, W('write ')) <> 0;
 
   if isSudoWrite then
   begin
-    wpath := appName + 6;
-    if wpath[0] = 0 then
+    if sub[6] = 0 then
     begin
       ShellPrint(W('[!] Usage: sudo write <path>'#10));
       Exit;
     end;
     ShellPrint(W('[*] Enter content. End with a single ''.'' on its own line:'#10));
-    sudoContentLen := CaptureWriteContent(@SudoContent[0], CONTENT_CAP);
+    PreLen := CaptureWriteContent(@SudoContent[0], CONTENT_CAP);
+  end;
+
+  if AuthPid < 0 then AuthPid := App_GetPIDByName(W('AUTH.EXE'));
+  if AuthPid < 0 then
+  begin
+    ShellPrint(W('[!] Auth server is not running.'#10));
+    PreLen := -1;
+    Exit;
   end;
 
   ShellPrint(W('[sudo] Password: '));
   ReadInput(@passBuf[0], 63, True);
 
-  if isSudoWrite then
-    sudoResult := Sys_SudoRun(appName, @passBuf[0], @SudoContent[0], QWord(sudoContentLen))
-  else
-    sudoResult := Sys_SudoRun(appName, @passBuf[0], nil, 0);
+  if AuthBuf = nil then
+  begin
+    mine := 0;
+    if (App_Call(QWord(AuthPid), $A001, 0, @mine) = 1) and (mine <> 0) then
+      AuthBuf := PWord(mine);
+  end;
+  r := 3;
+  if AuthBuf <> nil then
+  begin
+    for i := 0 to 62 do AuthBuf[i] := passBuf[i];
+    AuthBuf[63] := 0;
+    if App_Call(QWord(AuthPid), $A002, 0, @r) = 0 then r := 3;
+  end;
 
-  { Wipe the password and any captured content before the frame is reused. }
   for i := 0 to High(passBuf) do passBuf[i] := 0;
-  if isSudoWrite then
-    for i := 0 to sudoContentLen - 1 do SudoContent[i] := 0;
 
-  if sudoResult = 1 then
-    { success - the kernel already started the app, nothing to report }
-  else if sudoResult = 2 then
-    ShellPrint(W('[!] User is not in the sudoers file. This incident will be reported.'#10))
-  else if sudoResult = 3 then
-    ShellPrint(W('[!] Target application not found or corrupted.'#10))
+  if r = 1 then
+    DoSudoAuth := True
   else
-    ShellPrint(W('[!] Sorry, try again.'#10));
+  begin
+    if PreLen >= 0 then
+    begin
+      for i := 0 to PreLen - 1 do SudoContent[i] := 0;
+      PreLen := -1;
+    end;
+    if r = 2 then
+      ShellPrint(W('[!] User is not in the sudoers file. This incident will be reported.'#10))
+    else if r = 3 then
+      ShellPrint(W('[!] Authentication service unavailable.'#10))
+    else
+      ShellPrint(W('[!] Sorry, try again.'#10));
+  end;
 end;
 
 procedure AppMain; cdecl;
 var
+  elevated: Boolean;
+  savedUID, savedGID, savedCaps: QWord;
   myUID: Cardinal;
   cmdLen: Integer;
+  upMs: QWord;
   c: Word;
   pid: LongInt;
   fileSize: Cardinal;
@@ -572,6 +632,23 @@ begin
       end;
     end;
 
+    elevated := False;
+    if (cmdLen > 5) and StrStarts(SharedCmdBuffer, W('sudo ')) and (SharedCmdBuffer[5] <> 0) then
+    begin
+      savedUID := App_GetUID;
+      savedGID := App_GetGID;
+      savedCaps := App_DropCaps(QWord(-1));
+      if DoSudoAuth(SharedCmdBuffer + 5) then
+      begin
+        elevated := True;
+        { drop the "sudo " prefix: the rest runs through the normal chain }
+        for i := 0 to cmdLen - 5 do SharedCmdBuffer[i] := SharedCmdBuffer[i + 5];
+        cmdLen := cmdLen - 5;
+      end
+      else
+        cmdLen := 0;
+    end;
+
     if cmdLen > 0 then
     begin
       { The dispatch order below is the original's, and it matters: the bare
@@ -693,7 +770,7 @@ begin
         ShellPrint(W(#10'[*] Shell: Initiating System Shutdown. Sweeping workspace and signing off. Goodbye!'#10));
         ClearBuffer(SharedRespData, 8192);
         ClearBuffer(PByte(SharedNameBuffer), 512);
-        App_RunCmd(SharedCmdBuffer, GuiPixels);
+        App_Power(0);
       end
 
       else if StrEq(SharedCmdBuffer, W('reboot')) then
@@ -701,7 +778,7 @@ begin
         ShellPrint(W(#10'[*] Shell: Initiating System Reboot. Sweeping workspace... See you on the other side!'#10));
         ClearBuffer(SharedRespData, 8192);
         ClearBuffer(PByte(SharedNameBuffer), 512);
-        App_RunCmd(SharedCmdBuffer, GuiPixels);
+        App_Power(1);
       end
 
       else if StrEq(SharedCmdBuffer, W('mkdir')) then
@@ -868,20 +945,67 @@ begin
         ShellPrint(W('[!] Usage: sudo <app>'#10))
 
       else if StrStarts(SharedCmdBuffer, W('sudo ')) then
+        ShellPrint(W('[!] Nested sudo is not allowed.'#10))
+
+      else if StrEq(SharedCmdBuffer, W('clear')) then
+        App_Clear($00111111)
+
+      else if StrEq(SharedCmdBuffer, W('help')) then
+        ShellPrint(W('NekkoOS Microkernel'#10'Commands: clear, help, mem, uptime, pci, date, uname, run, daemon, ls, cat, cd, write, logout'#10))
+
+      else if StrEq(SharedCmdBuffer, W('uname')) then
+        ShellPrint(W('NekkoOS Microkernel ' + ArchName + #10))
+
+      else if StrEq(SharedCmdBuffer, W('mem')) then
       begin
-        if SharedCmdBuffer[5] = 0 then
-          ShellPrint(W('[!] Usage: sudo <app>'#10))
-        else
-          DoSudoCmd(SharedCmdBuffer + 5);
+        ShellPrint(W('Free memory:'#9#9));
+        PrintHex(App_SysInfo(0));
+        ShellPrint(W(' MB'#10));
       end
 
+      else if StrEq(SharedCmdBuffer, W('uptime')) then
+      begin
+        upMs := App_SysInfo(1);
+        ShellPrint(W('System Uptime: '));
+        PrintHex(upMs div 1000);
+        ShellPrint(W(' seconds, '));
+        PrintHex(upMs mod 1000);
+        ShellPrint(W(' ms'#10#10));
+      end
+
+      else if StrEq(SharedCmdBuffer, W('pci')) then
+        App_SysInfo(2)
+
+      else if StrEq(SharedCmdBuffer, W('date')) then
+        App_SysInfo(3)
+
+      else if StrEq(SharedCmdBuffer, W('logout')) then
+        App_Logout
+
+      else if StrEq(SharedCmdBuffer, W('run')) or StrEq(SharedCmdBuffer, W('daemon')) then
+        ShellPrint(W('[!] Usage: run <program>   |   daemon <program>'#10))
+
+      else if StrStarts(SharedCmdBuffer, W('run ')) then
+        App_Spawn(SharedCmdBuffer + 4, False)
+
+      else if StrStarts(SharedCmdBuffer, W('daemon ')) then
+        App_Spawn(SharedCmdBuffer + 7, True)
+
+      else if elevated then
+        App_Spawn(SharedCmdBuffer, False)
+
       else
-        { Not a builtin: let the kernel's internal shell have it. }
-        App_RunCmd(SharedCmdBuffer, GuiPixels);
+      begin
+        ShellPrint(W('[!] Unknown Command: '));
+        ShellPrint(SharedCmdBuffer);
+        ShellPrint(W(#10));
+      end;
 
       { Wipe the command line so the next prompt starts clean. }
       for i := 0 to CMD_MAX - 1 do SharedCmdBuffer[i] := 0;
     end;
+
+    if elevated then App_Unelevate(savedUID, savedGID, savedCaps);
   end;
 end;
 

@@ -392,6 +392,9 @@ type
     MemoryMapSize:        QWord;
     DescriptorSize:       QWord;
     AcpiRsdp:             QWord;
+    { The boot bundle (BUNDLE.BIN) as read into memory; 0 when absent. }
+    BundleBase:           QWord;
+    BundleSize:           QWord;
   end;
 
 { ==========================================================================
@@ -456,8 +459,8 @@ type
   TSizeGuardAcpiBgrt_Hi= array[0..(56 - SizeOf(TAcpiBgrt))] of Byte;
   TSizeGuardBmpHeader= array[0..(SizeOf(TBmpHeader) - 54)] of Byte;
   TSizeGuardBmpHeader_Hi= array[0..(54 - SizeOf(TBmpHeader))] of Byte;
-  TSizeGuardBootInfo= array[0..(SizeOf(TNekkoBootInfo) - 64)] of Byte;
-  TSizeGuardBootInfo_Hi= array[0..(64 - SizeOf(TNekkoBootInfo))] of Byte;
+  TSizeGuardBootInfo= array[0..(SizeOf(TNekkoBootInfo) - 80)] of Byte;
+  TSizeGuardBootInfo_Hi= array[0..(80 - SizeOf(TNekkoBootInfo))] of Byte;
 
 { ==========================================================================
   UEFI SERVICE SIGNATURES
@@ -1437,7 +1440,9 @@ var
 
   loadedImage: PEfiLoadedImage;
   fileSystem: PEfiSimpleFileSystem;
-  rootDir, kernelFile: PEfiFileProtocol;
+  rootDir, kernelFile, bundleFile: PEfiFileProtocol;
+  bundleBuf: Pointer;
+  bundleBase, bundleSize: QWord;
   openStatus: LongInt;
 
   infoSize, actualFileSize: QWord;
@@ -1911,6 +1916,35 @@ begin
     while true do ;
   end;
 
+  { The boot bundle: the first servers, read into memory so the kernel does
+    not need a disk driver to start them. Optional; the kernel checks it
+    against a digest inside the signed kernel image. Runtime-services data
+    (type 6) so nothing ever hands the pages out again. }
+  bundleBase := 0;
+  bundleSize := 0;
+  bundleFile := nil;
+  if Uefi_FileOpen(rootDir, @bundleFile, U16('BUNDLE.BIN'), 1, 0) = 0 then
+  begin
+    infoSize := 0;
+    Uefi_FileGetInfo(bundleFile, @GUID_FILE_INFO, @infoSize, nil);
+    infoBuffer := nil;
+    Uefi_AllocatePool(bs, 2, infoSize, @infoBuffer);
+    Uefi_FileGetInfo(bundleFile, @GUID_FILE_INFO, @infoSize, infoBuffer);
+    bundleSize := PEfiFileInfo(infoBuffer)^.FileSize;
+    Uefi_FreePool(bs, infoBuffer);
+    bundleBuf := nil;
+    Uefi_AllocatePool(bs, 6, bundleSize, @bundleBuf);
+    if bundleBuf <> nil then
+    begin
+      Uefi_FileRead(bundleFile, @bundleSize, bundleBuf);
+      bundleBase := QWord(bundleBuf);
+    end
+    else
+      bundleSize := 0;
+    Uefi_FileClose(bundleFile);
+    Print(conOut, U16('[BOOT] bundle loaded'#13#10));
+  end;
+
   { ---------------------------------------------------------- }
   { Boot contract: build the final memory map, then hand it and  }
   { the resolved video state to the kernel.                     }
@@ -1944,6 +1978,8 @@ begin
   bootInfo^.MemoryMapSize := finalMemoryMapSize;
   bootInfo^.DescriptorSize := finalDescriptorSize;
   bootInfo^.AcpiRsdp := rsdpAddress;
+  bootInfo^.BundleBase := bundleBase;
+  bootInfo^.BundleSize := bundleSize;
 
   { ==========================================================
     [DEBUG] Debugger handshake: 2 second window on COM1 looking

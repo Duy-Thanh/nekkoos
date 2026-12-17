@@ -14,6 +14,7 @@ test:
 	python3 test/automation/extra_test.py
 	python3 test/automation/hwcheck_test.py
 	python3 test/automation/isolation_test.py
+	python3 test/automation/bundle_test.py
 
 verify:
 	./verify_pascal_link.sh

@@ -36,7 +36,7 @@ implementation
 
 uses arch_interface, arch_hal, io, kstring, libc, pmm, memmap_scan, heap,
   ipc_kernel, prng, strandscheduler, scheduler, ata_kernel, fat16_kernel,
-  input_drv, program_loader, console, terminal, kstate, kernel_core, caps;
+  input_drv, program_loader, console, terminal, kstate, kernel_core, caps, boot_bundle;
 
 const
   { How long a daemon may take to report ready before it is treated as stuck. }
@@ -138,7 +138,8 @@ var
 begin
   SpawnDaemon := -1;
   size := 0;
-  raw := Fat16K_ReadFile(name, @size, -1);
+  raw := Bundle_Load(name, @size);
+  if raw = nil then raw := Fat16K_ReadFile(name, @size, -1);
   if raw = nil then
   begin
     if required then
@@ -163,7 +164,8 @@ type
 { NekkoBootInfo field offsets (src/boot/BootContract.cs):
     0 FrameBufferBase u64 | 8 FrameBufferSize u64 | 16 HorizontalResolution u32
     20 VerticalResolution u32 | 24 PixelsPerScanLine u32 | 32 MemoryMap ptr
-    40 MemoryMapSize u64 | 48 DescriptorSize u64 | 56 AcpiRsdp u64 }
+    40 MemoryMapSize u64 | 48 DescriptorSize u64 | 56 AcpiRsdp u64
+    64 BundleBase u64 | 72 BundleSize u64 }
 function BI_Q(bi: PBootInfo; off: Integer): QWord; inline;
 begin
   BI_Q := PQWord(bi + off)^;
@@ -242,6 +244,17 @@ begin
   Hal_PlatformGate;
 
   { ── Phase 6: daemons ── }
+  { The loader's boot bundle (if any) must match the digest signed into this
+    image; a swapped or damaged one stops the boot rather than running code
+    nobody vouched for. }
+  if not Bundle_Init(BI_Q(bootInfo, 64), BI_Q(bootInfo, 72)) then
+  begin
+    Say($00FF0000, '[!] FATAL: boot bundle does not match the signed digest - refusing to boot.'#13#10);
+    HaltForever;
+  end;
+  if Bundle_Present then
+    Say($0000FF00, '[+] Boot bundle verified.'#13#10);
+
   SpawnDaemon(W('ACPI.EXE'), True, 3, CAP_IOPORT or CAP_MMIO or CAP_HWINFO);
 
   Say($00FFFF00, '[*] Kernel: Waiting for ACPI Daemon to discover IOAPIC...'#13#10);
@@ -379,8 +392,12 @@ begin
     Io_Hlt;
   end;
 
+  { The auth server is the only thread that may raise another to root. }
+  SpawnDaemon(W('AUTH.EXE'), True, 3, CAP_AUTHORITY);
+
   size := 0;
-  raw := Fat16K_ReadFile(W('SYSLOGON.EXE'), @size, -1);
+  raw := Bundle_Load(W('SYSLOGON.EXE'), @size);
+  if raw = nil then raw := Fat16K_ReadFile(W('SYSLOGON.EXE'), @size, -1);
   if raw <> nil then
     Program_LoadAndRun(raw, size, False, False, True, CAPS_ALL, W('SYSLOGON.EXE'), 2)
   else

@@ -35,6 +35,9 @@ const
   CAP_IPC_PRIV     = QWord($0200);   { send kill / shutdown / reboot messages }
   CAP_ATA_RAW      = QWord($0400);   { talk to the ATA daemon }
 
+  CAP_AUTHORITY    = QWord($0800);   { raise another thread to root (auth server only) }
+
+  { Deliberately NOT part of CAPS_ALL: only the auth server is spawned with it. }
   CAPS_ALL         = QWord($07FF);
   { Passed where a mask is expected: "give the child its parent's rights". }
   CAPS_INHERIT     = QWord($8000000000000000);
