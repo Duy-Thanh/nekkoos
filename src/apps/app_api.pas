@@ -59,7 +59,7 @@ function  App_GetChar: Word;
 function  App_SysInfo(kind: Cardinal): QWord;
 { Start the program `name` from the volume; background = a daemon (needs
   CAP_SPAWN_DAEMON). Returns 1 on success. }
-function  App_Spawn(name: PWord; background: Boolean): QWord;
+function  App_SpawnImage(name: PWord; image: Pointer; len: QWord; background: Boolean): QWord;
 { 0 shut down, 1 reboot; needs CAP_POWER. Does not return on success. }
 procedure App_Power(op: Cardinal);
 { End this session and show the login screen again. }
@@ -121,8 +121,6 @@ procedure App_OutByte(port: Word; value: Word);
 function  App_InWord(port: Word): Word;
 procedure App_OutWord(port: Word; value: Word);
 procedure App_OutDword(port: Word; value: Cardinal);
-procedure App_AcquireAtaHw;
-procedure App_ReleaseAtaHw;
 
 { Field accessors for the private records. A pointer of nil yields a zero /
   no-op, so callers do not need to bounds-check. }
@@ -300,8 +298,8 @@ begin App_GetChar := Word(Sys(4, 0, 0, 0, 0)); end;
 function App_SysInfo(kind: Cardinal): QWord;
 begin App_SysInfo := Sys(108, kind, 0, 0, 0); end;
 
-function App_Spawn(name: PWord; background: Boolean): QWord;
-begin App_Spawn := Sys(109, QWord(name), QWord(Ord(background)), 0, 0); end;
+function App_SpawnImage(name: PWord; image: Pointer; len: QWord; background: Boolean): QWord;
+begin App_SpawnImage := Sys(109, QWord(name), QWord(image), len, QWord(Ord(background))); end;
 
 procedure App_Power(op: Cardinal);
 begin Sys(110, op, 0, 0, 0); end;
@@ -447,11 +445,5 @@ asm
   mov dx, di
   out dx, eax
 end;
-
-procedure App_AcquireAtaHw;
-begin Sys(60, 0, 0, 0, 0); end;
-
-procedure App_ReleaseAtaHw;
-begin Sys(61, 0, 0, 0, 0); end;
 
 end.

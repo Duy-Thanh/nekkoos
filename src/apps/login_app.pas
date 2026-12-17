@@ -48,7 +48,7 @@ procedure AppMain; cdecl; public name 'AppMain';
 
 implementation
 
-uses app_api, libc, kstring, kerncrypto;
+uses app_api, fs_client, libc, kstring, kerncrypto;
 
 const
   { --- SharedMemoryBlock layout (C#: fixed byte fields, pack = 1) --- }
@@ -630,7 +630,7 @@ begin
         be working in a directory the user may not be able to read. }
       ChangeDirectoryIPC(W('\'));
 
-      App_Spawn(W('SHELL.EXE'), False);
+      Fs_Spawn(W('SHELL.EXE'), False);
 
       { Privileges are gone; now actually enter the home directory, so the
         rights are proven rather than assumed. A failure here is not fatal. }

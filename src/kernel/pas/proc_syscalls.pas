@@ -10,7 +10,8 @@
   does that itself and asks for exactly four things:
 
     108 SysInfo(kind)   free memory, uptime, platform scans, architecture
-    109 Spawn(name, f)  start a program from the volume (f bit 0: background)
+    109 Spawn(name, image, len, f)  start a program from an image in the caller's
+                        memory (f bit 0: background)
     110 Power(op)       shut down or reboot (needs CAP_POWER)
     111 Logout          end the session and bring the login screen back
   =========================================================================
@@ -40,7 +41,10 @@ procedure Proc_Logout(id: Integer; ctx: PQWord);
 implementation
 
 uses libc, arch_interface, console, kstring, heap, pmm, scheduler, syscall_security,
-  syscall_impl, syscall_core, arch_hal, fat16_kernel, program_loader, power, pci, terminal, caps;
+  syscall_impl, syscall_core, arch_hal, boot_bundle, program_loader, power, pci, terminal, caps;
+
+const
+  MAX_IMAGE_BYTES = 1024 * 1024;
 
 procedure Say(const msg: AnsiString);
 begin
@@ -53,35 +57,32 @@ begin
   Con_Print(W(msg));
 end;
 
-procedure HandleRunOrDaemon(id: Integer; arg: PWord; argLen: Word; isDaemon: Boolean; ctx: PQWord);
+{ The program image arrives in the caller's memory: the caller read the file
+  itself, through the file server and under its own account, so the kernel
+  never touches a disk. The child inherits the caller's rights, never more. }
+procedure HandleRunOrDaemon(id: Integer; arg: PWord; image: QWord; imageLen: QWord;
+  isDaemon: Boolean; ctx: PQWord);
 var
-  fileSize: Cardinal;
   rawData: PByte;
   isJailed: Boolean;
+  i: QWord;
 begin
-  if (argLen = 0) or (arg[0] = 0) then
-  begin
-    Ctx_SetRet(ctx, 0);
-    Exit;
-  end;
+  Ctx_SetRet(ctx, 0);
+  if (image = 0) or (imageLen = 0) or (imageLen > MAX_IMAGE_BYTES) or
+     (not IsUserRange(image, imageLen, False)) then Exit;
 
-  fileSize := 0;
-  Arch_EnableInterrupts;
-  rawData := Fat16K_ReadFile(arg, @fileSize, id);
-
+  rawData := Heap_Alloc(imageLen);
   if rawData = nil then
   begin
-    SayRed('[!] Kernel: Execute failed! File not found or OOM: ');
-    Con_Print(arg);
-    Say(#13#10);
+    SayRed('[!] Kernel: Execute failed! Out of memory.'#13#10);
     Exit;
   end;
+  for i := 0 to imageLen - 1 do rawData[i] := PByte(image)[i];
 
-  if not Program_IsRunnable(rawData, fileSize) then
+  if not Program_IsRunnable(rawData, imageLen) then
   begin
     SayRed('[!] Kernel FATAL: Not a program for this machine!'#13#10);
     Heap_Free(rawData);
-    Ctx_SetRet(ctx, 0);
     Exit;
   end;
 
@@ -93,7 +94,7 @@ begin
     Say('[!] ZERO TRUST: Untrusted App detected! Jailing in Phantom Sandbox...'#13#10);
   end;
 
-  Program_LoadAndRun(rawData, fileSize, isDaemon, isJailed, False, CAPS_INHERIT, arg, 1);
+  Program_LoadAndRun(rawData, imageLen, isDaemon, isJailed, False, CAPS_INHERIT, arg, 1);
 
   if isDaemon then Con_SetColor($0000FF00);
   Ctx_SetRet(ctx, 1);
@@ -113,17 +114,14 @@ begin
   fileSize := 0;
   Arch_EnableInterrupts;
 
-  { Reload the login program from the volume root. (The C# port of this
-    handler read ETC/PASSWD here and then tested it for an MZ header, which
-    could never succeed; it was a botched edit of the original, which read
-    syslogon.exe.) }
-  Fat16K_Cd(W(''), -1);
-  rawData := Fat16K_ReadFile(W('syslogon.exe'), @fileSize, id);
+  { The login program comes from the boot bundle, which the boot loader
+    verified; it does not depend on the disk. }
+  rawData := Bundle_Load(W('SYSLOGON.EXE'), @fileSize);
   if (rawData <> nil) and Program_IsRunnable(rawData, fileSize) then
-    Program_LoadAndRun(rawData, fileSize, False, False, True, CAPS_ALL, W('syslogon.exe'), 1)
+    Program_LoadAndRun(rawData, fileSize, False, False, True, CAPS_ALL, W('SYSLOGON.EXE'), 1)
   else
   begin
-    SayRed('[!] FATAL: Cannot find syslogon.exe! System Halt!'#13#10);
+    SayRed('[!] FATAL: Cannot find SYSLOGON.EXE! System Halt!'#13#10);
     if rawData <> nil then Heap_Free(rawData);
     while True do Arch_Halt;
   end;
@@ -170,13 +168,15 @@ end;
 
 procedure Proc_Spawn(id: Integer; callerCaps: QWord; ctx: PQWord);
 var
-  namePtr, flags: QWord;
+  namePtr, image, imageLen, flags: QWord;
   name: array[0..255] of Word;
   i: Integer;
   isDaemon: Boolean;
 begin
   namePtr := Ctx_GetArg(ctx, 1);
-  flags := Ctx_GetArg(ctx, 2);
+  image := Ctx_GetArg(ctx, 2);
+  imageLen := Ctx_GetArg(ctx, 3);
+  flags := Ctx_GetArg(ctx, 4);
   Ctx_SetRet(ctx, 0);
   if (namePtr = 0) or (not IsUserString(namePtr, 255)) then Exit;
   i := 0;
@@ -195,7 +195,7 @@ begin
     Con_SetColor($00FFFFFF);
     Exit;
   end;
-  HandleRunOrDaemon(id, @name[0], Word(i), isDaemon, ctx);
+  HandleRunOrDaemon(id, @name[0], image, imageLen, isDaemon, ctx);
   Con_SetColor($00FFFFFF);
 end;
 

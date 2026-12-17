@@ -63,8 +63,6 @@ const
   APP_SLOT_IN_WORD               = 31;
   APP_SLOT_OUT_WORD              = 32;
   APP_SLOT_OUT_DWORD             = 33;
-  APP_SLOT_ACQUIRE_ATA_HW        = 34;
-  APP_SLOT_RELEASE_ATA_HW        = 35;
   APP_SLOT_FREE_MEM              = 37;
 
   { TMessage and TProcessInfo are deliberately NOT exposed here. A record
@@ -95,7 +93,7 @@ function  App_ReceiveIPC(msg: Pointer): LongInt;
 function  App_GetSharedMem: QWord;
 function  App_GetChar: Word;
 function  App_SysInfo(kind: Cardinal): QWord;
-function  App_Spawn(name: PWord; background: Boolean): QWord;
+function  App_SpawnImage(name: PWord; image: Pointer; len: QWord; background: Boolean): QWord;
 procedure App_Power(op: Cardinal);
 procedure App_Logout;
 function  App_GetThreadUID(targetTid: Cardinal): Cardinal;
@@ -149,8 +147,6 @@ procedure App_OutByte(port: Word; value: Word);
 function  App_InWord(port: Word): Word;
 procedure App_OutWord(port: Word; value: Word);
 procedure App_OutDword(port: Word; value: Cardinal);
-procedure App_AcquireAtaHw;
-procedure App_ReleaseAtaHw;
 
 { Field accessors for the private records. A pointer of nil yields a zero /
   no-op, so callers do not need to bounds-check. }
@@ -316,8 +312,6 @@ procedure S_OutByte(port, value: Word); cdecl;      begin end;
 function  S_InWord(port: Word): Word; cdecl;        begin S_InWord := 0; end;
 procedure S_OutWord(port, value: Word); cdecl;      begin end;
 procedure S_OutDword(port: Word; value: Cardinal); cdecl; begin end;
-procedure S_AcquireAtaHw; cdecl;                    begin Sys(60, 0, 0, 0, 0); end;
-procedure S_ReleaseAtaHw; cdecl;                    begin Sys(61, 0, 0, 0, 0); end;
 function  S_FreeMem(a, n: QWord): QWord; cdecl; begin S_FreeMem := Sys(103, a, n, 0, 0); end;
 
 const
@@ -344,7 +338,6 @@ begin
   Slots[APP_SLOT_REDIRECT_TERMINAL] := @S_RedirectTerminal; Slots[APP_SLOT_IN_BYTE] := @S_InByte;
   Slots[APP_SLOT_OUT_BYTE] := @S_OutByte;           Slots[APP_SLOT_IN_WORD] := @S_InWord;
   Slots[APP_SLOT_OUT_WORD] := @S_OutWord;           Slots[APP_SLOT_OUT_DWORD] := @S_OutDword;
-  Slots[APP_SLOT_ACQUIRE_ATA_HW] := @S_AcquireAtaHw; Slots[APP_SLOT_RELEASE_ATA_HW] := @S_ReleaseAtaHw;
   Slots[APP_SLOT_FREE_MEM] := @S_FreeMem;
 end;
 
@@ -363,7 +356,7 @@ function  App_ReceiveIPC(msg: Pointer): LongInt;     begin App_ReceiveIPC := S_R
 function  App_GetSharedMem: QWord;                   begin App_GetSharedMem := S_GetSharedMem; end;
 function  App_GetChar: Word;                         begin App_GetChar := S_GetChar; end;
 function  App_SysInfo(kind: Cardinal): QWord;            begin App_SysInfo := Sys(108, kind, 0, 0, 0); end;
-function  App_Spawn(name: PWord; background: Boolean): QWord; begin App_Spawn := Sys(109, QWord(name), QWord(Ord(background)), 0, 0); end;
+function  App_SpawnImage(name: PWord; image: Pointer; len: QWord; background: Boolean): QWord; begin App_SpawnImage := Sys(109, QWord(name), QWord(image), len, QWord(Ord(background))); end;
 procedure App_Power(op: Cardinal);                        begin Sys(110, op, 0, 0, 0); end;
 procedure App_Logout;                                     begin Sys(111, 0, 0, 0, 0); end;
 function  App_GetProcessInfoRaw(tid: Cardinal; buf: Pointer): LongInt; begin App_GetProcessInfoRaw := S_GetProcessInfo(tid, buf); end;
@@ -416,7 +409,5 @@ procedure App_OutByte(port: Word; value: Word);      begin S_OutByte(port, value
 function  App_InWord(port: Word): Word;              begin App_InWord := S_InWord(port); end;
 procedure App_OutWord(port: Word; value: Word);      begin S_OutWord(port, value); end;
 procedure App_OutDword(port: Word; value: Cardinal); begin S_OutDword(port, value); end;
-procedure App_AcquireAtaHw;                          begin S_AcquireAtaHw; end;
-procedure App_ReleaseAtaHw;                          begin S_ReleaseAtaHw; end;
 
 end.

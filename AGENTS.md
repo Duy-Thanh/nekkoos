@@ -35,7 +35,7 @@ make test        # smoke + extra + hwcheck
 ```
 src/
   boot/            # boot.pas (UEFI bootloader), boot_io.asm
-  kernel/pas/      # kernel generic: scheduler, ipc_kernel, heap, pmm, fat16_kernel, ata_kernel,
+  kernel/pas/      # kernel generic: scheduler, ipc_kernel, heap, pmm, 
                    #   syscall_dispatch, kernel_main, console, sudo_dispatch, proc_syscalls, elf_loader ...
   arch/
     arch_interface.pas   # Pascal khai báo Arch_* primitives (implement trong Hardware.asm)
@@ -144,7 +144,7 @@ Con trỏ hàm do firmware/asm cấp đọc ra rồi ép sang kiểu thủ tục
 | HardwareChecks.cs | `arch/x86_64/hardware_checks.pas` |
 | GDT / IDT / PIC / PIT / APIC / IOAPIC / VMM .cs | cùng tên `.pas` trong `arch/x86_64/` |
 | Terminal.cs | `terminal.pas` (vẽ) + `console.pas` (khoá màn hình, màu theo thread, shadow buffer) |
-| ATA.cs / FAT16.cs | `ata_kernel.pas` / `fat16_kernel.pas` |
+| ATA.cs / FAT16.cs | `apps/ata_app.pas` / `apps/fat16_app.pas` (Ring 3; kernel không còn driver đĩa) |
 | Heap.cs / IPC.cs / PMM.cs | `heap.pas` / `ipc_kernel.pas` (+`ipc.pas`) / `pmm.pas` |
 | Power.cs / PCI.cs | `drivers/power.pas` / `drivers/pci.pas` |
 | KeyboardDriver.cs / MouseDriver.cs | `drivers/input_drv.pas` |
@@ -236,8 +236,7 @@ Không có vDSO, không có địa chỉ kernel trong app. Cổng I/O là `in`/`
 | 50 | RequestFramebuffer |  |
 | 51 | GetScreenInfo |  |
 | 52 | RedirectTerminal | root |
-| 60 | AcquireAtaHw |  |
-| 61 | ReleaseAtaHw |  |
+| 60, 61 | (đã bỏ) | kernel không còn driver ATA nên không còn khoá phần cứng |
 | 88 | (đã bỏ) | kernel không còn phân tích dòng lệnh; xem 108-111 |
 | 89 | GetUID |  |
 | 90 | GetThreadUID |  |
@@ -258,7 +257,7 @@ Không có vDSO, không có địa chỉ kernel trong app. Cổng I/O là `in`/`
 | 106 | IpcReply | (client, giá trị): chỉ thread mà client đã gọi mới trả lời được; trả 1/0 |
 | 107 | IpcCallResult | sau 105: 1 và câu trả lời ở kết quả 2, hoặc 0 nếu hết giờ |
 | 108 | SysInfo | (loại): 0 MiB trống, 1 uptime ms (trả về); 2 in danh sách PCI; 3 in đồng hồ phần cứng |
-| 109 | Spawn | (tên UTF-16, cờ bit 0 = daemon): chạy chương trình từ ổ đĩa; daemon cần `CAP_SPAWN_DAEMON` |
+| 109 | Spawn | (tên UTF-16, ảnh chương trình, độ dài, cờ bit 0 = daemon): chạy một ảnh ELF nằm trong bộ nhớ của người gọi (người gọi tự đọc file qua daemon FAT16, xem `fs_client.pas`); con thừa kế quyền của cha; daemon cần `CAP_SPAWN_DAEMON` |
 | 110 | Power | 0 tắt máy, 1 khởi động lại; cần `CAP_POWER` |
 | 111 | Logout | kết thúc phiên, hiện lại màn hình đăng nhập |
 | 112 | Elevate | (tid): nâng thread lên root; chỉ thread có `CAP_AUTHORITY` (AUTH.EXE) |

@@ -38,7 +38,7 @@ function Smp_GetCoreCountAwake: Cardinal;
 implementation
 
 uses arch_interface, io, kstring, libc, pmm, console, terminal, serial, vmm,
-  apic, gdt, scheduler, heap, fat16_kernel, spinlock;
+  apic, gdt, scheduler, heap, boot_bundle, spinlock;
 
 procedure GetIdtr(p: Pointer); cdecl; external name 'Arch_GetIDTR';
 
@@ -300,7 +300,7 @@ begin
   Con_Print(W('[*] SMP Controller: Reading Trampoline Payload...'#13#10));
 
   smpBinSize := 0;
-  payload := Fat16K_ReadFile(W('SMP.BIN'), @smpBinSize, -1);
+  payload := Bundle_Load(W('SMP.BIN'), @smpBinSize);
   if (payload = nil) or (smpBinSize = 0) then Exit;
 
   Vmm_MapPage(TRAMPOLINE_BASE, TRAMPOLINE_BASE, $03);
