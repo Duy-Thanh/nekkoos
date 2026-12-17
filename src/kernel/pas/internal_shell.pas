@@ -36,13 +36,13 @@ function InternalShell_ParseCommand_Pas(cmdStr: PWord; outAction: PByte; outArg:
 { Execute the command in the NUL-terminated user string at ctx arg 1 (syscall 88).
   Sets the syscall return (1 handled, 0 refused) and returns 0; the dispatcher
   must ignore the value (it is not an RSP). }
-function InternalShell_Dispatch(id: Integer; currentTicks: QWord; isKing: Boolean;
+function InternalShell_Dispatch(id: Integer; currentTicks: QWord; callerCaps: QWord;
   ctx: PQWord): QWord;
 
 implementation
 
 uses arch_interface, console, kstring, heap, pmm, scheduler, syscall_security,
-  syscall_impl, syscall_core, arch_hal, fat16_kernel, program_loader, power, pci, terminal;
+  syscall_impl, syscall_core, arch_hal, fat16_kernel, program_loader, power, pci, terminal, caps;
 
 { TShellAction lives here, not in the interface: an enum reachable from the
   interface makes FPC emit RTTI that lld cannot resolve (AGENTS.md §6.3b).
@@ -325,7 +325,7 @@ begin
     Say('[!] ZERO TRUST: Untrusted App detected! Jailing in Phantom Sandbox...'#13#10);
   end;
 
-  Program_LoadAndRun(rawData, fileSize, isDaemon, isJailed, False, arg, 1);
+  Program_LoadAndRun(rawData, fileSize, isDaemon, isJailed, False, CAPS_INHERIT, arg, 1);
 
   if isDaemon then Con_SetColor($0000FF00);
 end;
@@ -351,7 +351,7 @@ begin
   Fat16K_Cd(W(''), -1);
   rawData := Fat16K_ReadFile(W('syslogon.exe'), @fileSize, id);
   if (rawData <> nil) and Program_IsRunnable(rawData, fileSize) then
-    Program_LoadAndRun(rawData, fileSize, False, False, True, W('syslogon.exe'), 1)
+    Program_LoadAndRun(rawData, fileSize, False, False, True, CAPS_ALL, W('syslogon.exe'), 1)
   else
   begin
     SayRed('[!] FATAL: Cannot find syslogon.exe! System Halt!'#13#10);
@@ -374,7 +374,7 @@ begin
   Sched_TerminateCurrentTask;
 end;
 
-function InternalShell_Dispatch(id: Integer; currentTicks: QWord; isKing: Boolean;
+function InternalShell_Dispatch(id: Integer; currentTicks: QWord; callerCaps: QWord;
   ctx: PQWord): QWord;
 var
   cmdPtr: QWord;
@@ -429,10 +429,10 @@ begin
     SA_DATE:
       Hal_PrintWallClock;
     SA_POWEROFF:
-      if isKing then Power_Shutdown
+      if (callerCaps and CAP_POWER) <> 0 then Power_Shutdown
       else SayRed('[!] Permission Denied: Only Root can shutdown the system!'#13#10);
     SA_REBOOT:
-      if isKing then Power_Reboot
+      if (callerCaps and CAP_POWER) <> 0 then Power_Reboot
       else SayRed('[!] Permission Denied: Only Root can reboot the system!'#13#10);
     SA_UNAME:
       begin
@@ -445,7 +445,7 @@ begin
     SA_RUN, SA_DAEMON:
       begin
         isDaemon := TShellAction(action) = SA_DAEMON;
-        if (not isKing) and isDaemon then
+        if ((callerCaps and CAP_SPAWN_DAEMON) = 0) and isDaemon then
         begin
           SayRed('[!] Permission Denied: Only Root can spawn Daemons!'#13#10);
           Con_SetColor($00FFFFFF);
@@ -468,10 +468,10 @@ begin
   Ctx_SetRet(ctx, 1);
 end;
 
-function InternalShell_Dispatch_Pas(id: Integer; currentTicks: QWord; isKing: Byte;
+function InternalShell_Dispatch_Pas(id: Integer; currentTicks: QWord; callerCaps: QWord;
   ctx: PQWord): QWord; cdecl; public name 'InternalShell_Dispatch_Pas';
 begin
-  InternalShell_Dispatch_Pas := InternalShell_Dispatch(id, currentTicks, isKing <> 0, ctx);
+  InternalShell_Dispatch_Pas := InternalShell_Dispatch(id, currentTicks, callerCaps, ctx);
 end;
 
 end.

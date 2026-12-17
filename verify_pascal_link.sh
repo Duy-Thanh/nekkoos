@@ -26,7 +26,7 @@ stray=$(find src -name '*.cs' -print)
 if [ -n "$stray" ]; then echo "[verify] FAIL: C# sources present:"; echo "$stray"; fail=1; fi
 
 echo "[verify] no RTTI in any Pascal object..."
-for o in build/*.o build/user/*.o; do
+for o in build/*.o build/kernel/*.o build/user/*.o; do
     [ -e "$o" ] || continue
     if objdump -t "$o" 2>/dev/null | grep -qF 'RTTI_$'; then
         echo "[verify] FAIL: RTTI symbols in $o"
@@ -57,8 +57,8 @@ PY
 done
 
 echo "[verify] image exports..."
-export_of() { objdump -p "$1" 2>/dev/null | grep -c "$2" || true; }
-[ -f Kernel.exe ] && [ "$(export_of Kernel.exe KernelMain)" -ge 1 ] || { echo "[verify] FAIL: Kernel.exe missing or does not export KernelMain"; fail=1; }
+[ -f Kernel.exe ] && objdump -f Kernel.exe | grep -q 'elf64-x86-64' && nm Kernel.exe 2>/dev/null | grep -qw KernelMain \
+    || { echo "[verify] FAIL: Kernel.exe missing, not an x86_64 ELF, or no KernelMain"; fail=1; }
 for app in Shell.exe SysLogon.exe FAT16.exe ATA.exe Mouse.exe acpi.exe; do
     [ -f "$app" ] && objdump -f "$app" | grep -q 'elf64-x86-64' || { echo "[verify] FAIL: $app missing or not an x86_64 ELF"; fail=1; }
 done

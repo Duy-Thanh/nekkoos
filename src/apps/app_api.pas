@@ -92,6 +92,14 @@ function  App_CreateSharedBuffer(destPid: Cardinal; numPages: QWord;
 { Return `pages` pages of your own memory starting at `addr` (page aligned) to
   the system; result = pages actually released. Slot 37. }
 function  App_FreeMem(addr, pages: QWord): QWord;
+{ Keep only the capabilities in `keep` (see caps.pas); returns what is left. }
+function  App_DropCaps(keep: QWord): QWord;
+{ Synchronous call: send (msgType, payload) to thread `target` and wait for its
+  App_Reply. Returns 1 and the answer in `reply^`, or 0 when refused or when no
+  answer came within a few seconds. }
+function  App_Call(target, msgType, payload: QWord; reply: PQWord): QWord;
+{ Answer the thread `client` that called us; the kernel refuses anyone else. }
+function  App_Reply(client, value: QWord): QWord;
 function  App_SudoRun(appName, password: PWord; content: PByte; contentLen: QWord): QWord;
 { Syscall 52: point the kernel console at another framebuffer (root only).
   The kernel reads (framebuffer, width, height, scanline); the old wrapper took
@@ -360,6 +368,19 @@ begin App_SudoRun := Sys(94, QWord(appName), QWord(password), QWord(content), co
 
 function App_FreeMem(addr, pages: QWord): QWord;
 begin App_FreeMem := Sys(103, addr, pages, 0, 0); end;
+
+function App_DropCaps(keep: QWord): QWord;
+begin App_DropCaps := Sys(104, keep, 0, 0, 0); end;
+
+function App_Call(target, msgType, payload: QWord; reply: PQWord): QWord;
+begin
+  reply^ := 0;
+  if Sys(105, target, msgType, payload, 0) = 0 then App_Call := 0
+  else App_Call := SysPair(107, 0, 0, reply);
+end;
+
+function App_Reply(client, value: QWord): QWord;
+begin App_Reply := Sys(106, client, value, 0, 0); end;
 
 procedure App_RedirectTerminal(newFb: QWord; w, h, scanLine: Cardinal);
 begin Sys(52, newFb, w, h, scanLine); end;

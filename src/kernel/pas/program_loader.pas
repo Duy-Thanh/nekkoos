@@ -26,7 +26,7 @@ function Program_IsRunnable(raw: PByte; size: Cardinal): Boolean;
 { Start it as a user thread named `name`. Returns the thread id or -1. Takes
   ownership of `raw`: it is freed whether or not the program starts. }
 function Program_LoadAndRun(raw: PByte; size: Cardinal; runInBackground, isJailed,
-  forceRoot: Boolean; name: PWord; priority: Byte): Integer;
+  forceRoot: Boolean; grant: QWord; name: PWord; priority: Byte): Integer;
 
 implementation
 
@@ -41,14 +41,14 @@ begin
 end;
 
 function Program_LoadAndRun(raw: PByte; size: Cardinal; runInBackground, isJailed,
-  forceRoot: Boolean; name: PWord; priority: Byte): Integer;
+  forceRoot: Boolean; grant: QWord; name: PWord; priority: Byte): Integer;
 begin
   Program_LoadAndRun := -1;
   if raw = nil then Exit;
   if Program_IsRunnable(raw, size) then
   begin
     Program_LoadAndRun := ElfLoader_Spawn(raw, size, runInBackground, isJailed,
-      forceRoot, name, priority);
+      forceRoot, grant, name, priority);
     if Program_LoadAndRun >= 0 then Con_Print(W('[+] Process Started!'#13#10));
   end;
   Heap_Free(raw);
