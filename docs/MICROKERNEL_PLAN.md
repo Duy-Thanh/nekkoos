@@ -1,6 +1,6 @@
 # Kế hoạch đại tu: microkernel thật và bỏ PE
 
-Trạng thái: **G0, G1, G2, G3, G4a (capability) và G4b (IPC call/reply) đã xong** (2026-12-17, x86_64; ARM64 chưa build lại). G4c (boot bundle) và G5 trở đi chưa làm.
+Trạng thái: **G0 đến G4, G5.1 (shell ra Ring 3) và G5.2 (sudo/mật khẩu ra `auth_app`) đã xong** (2026-12-17, x86_64; ARM64 chưa build lại). G5.2 trở đi chưa làm.
 Cả ba quyết định ở §5 đã được chấp thuận: ELF, capability, ARM64 được phép lệch.
 §1 mô tả hiện trạng **trước** G0/G1/G2.
 
@@ -116,7 +116,11 @@ Kết quả G4a: `caps.pas` định nghĩa 11 quyền; mỗi thread có `Caps`; 
 Kết quả G4b: syscall 105-107. `IpcCall` đi qua đúng các kiểm tra của `Send` (hàm `SendChecked`), ghi trạng thái chờ vào thread
 **trước** khi gửi nên câu trả lời không thể đến sớm hơn; `IpcReply` chỉ được chấp nhận từ thread mà lời gọi nhắm tới
 (kernel ghi `WaitingOn`), nên không thể giả mạo; quá 5 s thì tự bỏ. Test: `isolation_test.py` với `rpctest.exe`.
-Chưa làm: handle cho endpoint/IRQ (vẫn địa chỉ bằng thread id), boot bundle. S4/S5 của §1 vẫn mở.
+Kết quả G4c: bootloader đọc `BUNDLE.BIN` (ACPI, ATA, FAT16, MOUSE, SYSLOGON) vào RAM và đưa địa chỉ qua `BootInfo`
+(offset 64, 72). SHA-256 của bundle được `scripts/make_bundle.py` nhúng vào `Kernel.exe` **trước khi ký**; `boot_bundle.pas`
+tính lại và dừng boot nếu lệch, nên chuỗi tin cậy là: chữ ký RSA → kernel → băm → bundle. `SpawnDaemon` và SYSLOGON
+lấy từ bundle (thiếu bundle thì rơi về đọc FAT16 như cũ). Test: `bundle_test.py` (bundle sạch boot được, sửa 1 byte thì từ chối).
+Chưa làm: kernel vẫn còn driver FAT16/ATA riêng (đọc `run`, `cat`, logout...), bỏ ở G5.3; handle cho endpoint/IRQ (vẫn địa chỉ bằng thread id), boot bundle. S4/S5 của §1 vẫn mở.
 
 **G5. Đưa dịch vụ ra Ring 3**, theo thứ tự ít phụ thuộc trước:
 1. Shell builtin trong kernel (syscall 88) chuyển vào `shell_app`.
@@ -125,6 +129,11 @@ Chưa làm: handle cho endpoint/IRQ (vẫn địa chỉ bằng thread id), boot 
 4. Bàn phím, chuột, PCI, power thành server nhận IRQ qua IPC.
 5. Console: server giữ framebuffer; kernel chỉ giữ serial cho log và panic.
 6. Bỏ jail/phantom khỏi kernel (không có capability thì không làm được).
+
+Kết quả G5.1: syscall 88 (kernel tự phân tích chuỗi lệnh) đã bị xoá cùng `internal_shell.pas`. Shell Ring-3 tự xử lý
+`clear/help/uname/mem/uptime/pci/date/run/daemon/logout/shutdown/reboot`; kernel chỉ còn bốn lời gọi có kiểu 108-111
+(`proc_syscalls.pas`). Login và explorer dùng `App_Spawn`. Tạm giữ trong kernel: quét PCI/đọc đồng hồ (chờ G5.4),
+việc nạp chương trình từ đĩa (chờ G5.3), tắt/khởi động lại (`power.pas`, chờ G5.4). Test mới: `logout` trong `extra_test.py`.
 
 **G6. Đồng bộ ARM64**
 - Đưa bản ARM64 về cùng ABI, cùng server, cùng boot bundle.

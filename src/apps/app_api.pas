@@ -54,10 +54,20 @@ procedure App_GrantPort(port: Word);
 function  App_ReceiveIPC(msg: Pointer): LongInt;
 function  App_GetSharedMem: QWord;
 function  App_GetChar: Word;
-procedure App_RunCmd(name: PWord; arg: QWord);
+{ What a shell needs from the kernel (proc_syscalls.pas). kind: 0 free MiB,
+  1 uptime in ms (both returned); 2 prints the PCI list; 3 prints the clock. }
+function  App_SysInfo(kind: Cardinal): QWord;
+{ Start the program `name` from the volume; background = a daemon (needs
+  CAP_SPAWN_DAEMON). Returns 1 on success. }
+function  App_Spawn(name: PWord; background: Boolean): QWord;
+{ 0 shut down, 1 reboot; needs CAP_POWER. Does not return on success. }
+procedure App_Power(op: Cardinal);
+{ End this session and show the login screen again. }
+procedure App_Logout;
 function  App_GetThreadUID(targetTid: Cardinal): Cardinal;
 procedure App_SetUID(uid: Cardinal);
 function  App_GetUID: Cardinal;
+function  App_GetGID: Cardinal;
 procedure App_Yield;
 procedure App_WaitIPC;
 function  App_GetThreadGID(targetTid: Cardinal): Cardinal;
@@ -87,8 +97,6 @@ function  App_GetScreenInfo(out w, h, ppsl: QWord): LongInt;
   returns the caller's address in RAX and the TARGET's address in RBX. }
 function  App_CreateSharedBuffer(destPid: Cardinal; numPages: QWord;
   out targetVAddr: QWord): QWord;
-{ Run a command as another user. Args: appName, password, optional content
-  buffer and its length. Slot 36. }
 { Return `pages` pages of your own memory starting at `addr` (page aligned) to
   the system; result = pages actually released. Slot 37. }
 function  App_FreeMem(addr, pages: QWord): QWord;
@@ -100,7 +108,10 @@ function  App_DropCaps(keep: QWord): QWord;
 function  App_Call(target, msgType, payload: QWord; reply: PQWord): QWord;
 { Answer the thread `client` that called us; the kernel refuses anyone else. }
 function  App_Reply(client, value: QWord): QWord;
-function  App_SudoRun(appName, password: PWord; content: PByte; contentLen: QWord): QWord;
+{ Auth server only (CAP_AUTHORITY): raise thread `target` to root. Slot 112. }
+function  App_Elevate(target: QWord): QWord;
+{ Give the rights back after an elevation: (uid, gid, caps). Slot 113. }
+function  App_Unelevate(uid, gid, caps: QWord): QWord;
 { Syscall 52: point the kernel console at another framebuffer (root only).
   The kernel reads (framebuffer, width, height, scanline); the old wrapper took
   a thread id, which matched nothing. No app calls it yet. }
@@ -286,8 +297,17 @@ begin App_GetSharedMem := Sys(99, 0, 0, 0, 0); end;
 function App_GetChar: Word;
 begin App_GetChar := Word(Sys(4, 0, 0, 0, 0)); end;
 
-procedure App_RunCmd(name: PWord; arg: QWord);
-begin Sys(88, QWord(name), arg, 0, 0); end;
+function App_SysInfo(kind: Cardinal): QWord;
+begin App_SysInfo := Sys(108, kind, 0, 0, 0); end;
+
+function App_Spawn(name: PWord; background: Boolean): QWord;
+begin App_Spawn := Sys(109, QWord(name), QWord(Ord(background)), 0, 0); end;
+
+procedure App_Power(op: Cardinal);
+begin Sys(110, op, 0, 0, 0); end;
+
+procedure App_Logout;
+begin Sys(111, 0, 0, 0, 0); end;
 
 function App_GetThreadUID(targetTid: Cardinal): Cardinal;
 begin App_GetThreadUID := Cardinal(Sys(90, targetTid, 0, 0, 0)); end;
@@ -303,6 +323,9 @@ begin Sys(98, 0, 0, 0, 0); end;
 
 procedure App_WaitIPC;
 begin Sys(100, 0, 0, 0, 0); end;
+
+function App_GetGID: Cardinal;
+begin App_GetGID := Cardinal(Sys(92, $FFFFFFFF, 0, 0, 0)); end;
 
 function App_GetThreadGID(targetTid: Cardinal): Cardinal;
 begin App_GetThreadGID := Cardinal(Sys(92, targetTid, 0, 0, 0)); end;
@@ -363,8 +386,11 @@ begin
   App_CreateSharedBuffer := SysPair(101, destPid, numPages, @targetVAddr);
 end;
 
-function App_SudoRun(appName, password: PWord; content: PByte; contentLen: QWord): QWord;
-begin App_SudoRun := Sys(94, QWord(appName), QWord(password), QWord(content), contentLen); end;
+function App_Elevate(target: QWord): QWord;
+begin App_Elevate := Sys(112, target, 0, 0, 0); end;
+
+function App_Unelevate(uid, gid, caps: QWord): QWord;
+begin App_Unelevate := Sys(113, uid, gid, caps, 0); end;
 
 function App_FreeMem(addr, pages: QWord): QWord;
 begin App_FreeMem := Sys(103, addr, pages, 0, 0); end;

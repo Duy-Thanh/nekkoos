@@ -49,3 +49,4 @@ build/asm/ppas.sh
 # python bytecode cache
 __pycache__/
 *.pyc
+BUNDLE.BIN

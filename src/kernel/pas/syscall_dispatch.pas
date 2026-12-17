@@ -35,7 +35,7 @@ implementation
 
 uses arch_interface, console, kstring, libc, pmm, scheduler, ipc, ipc_kernel,
   ata_kernel, fat16_kernel, kstate, syscall_security, syscall_impl, syscall_core, arch_hal,
-  internal_shell, sudo_dispatch, caps;
+  proc_syscalls, caps;
 
 const
   PRIVILEGED_DEAD = QWord($DEAD);
@@ -167,6 +167,7 @@ var
   targetPid: Cardinal;
   numPages, targetVAddr, myVAddr: QWord;
   hwType: Cardinal;
+  tmpId: Integer;
 begin
   { Syscall handling runs with interrupts off: a context switch in the middle
     of page-table edits would leave CR3 and the thread's address space
@@ -392,6 +393,38 @@ begin
         Ctx_SetRet(ctx, caps and Ctx_GetArg(ctx, 1));
       end;
 
+    { 112: raise a thread to root for one command (auth server only). The
+      target must be blocked in a call to the caller, so a thread can only be
+      raised while it is waiting for the auth server's answer. }
+    112:
+      begin
+        Ctx_SetRet(ctx, 0);
+        tmpId := Integer(Ctx_GetArg(ctx, 1));
+        if ((caps and CAP_AUTHORITY) <> 0) and (tmpId >= 0) and (tmpId < Sched_GetThreadCount)
+           and (Sched_GetThreadWaitingOn(tmpId) = Cardinal(id) + 1) then
+        begin
+          Sched_SetThreadElevated(tmpId, 1);
+          Sched_SetThreadUID(tmpId, 0);
+          Sched_SetThreadGID(tmpId, 0);
+          Sched_SetThreadCaps(tmpId, CAPS_ALL);
+          Ctx_SetRet(ctx, 1);
+        end;
+      end;
+
+    { 113: give the raised rights back: (uid, gid, caps) }
+    113:
+      begin
+        Ctx_SetRet(ctx, 0);
+        if Sched_GetThreadElevated(id) <> 0 then
+        begin
+          Sched_SetThreadElevated(id, 0);
+          Sched_SetThreadUID(id, Cardinal(Ctx_GetArg(ctx, 1)));
+          Sched_SetThreadGID(id, Cardinal(Ctx_GetArg(ctx, 2)));
+          Sched_SetThreadCaps(id, Ctx_GetArg(ctx, 3) and CAPS_ALL);
+          Ctx_SetRet(ctx, 1);
+        end;
+      end;
+
     { 13: hardware report }
     13:
       begin
@@ -459,7 +492,11 @@ begin
       end;
 
     { 88: kernel builtin shell }
-    88: InternalShell_Dispatch(id, currentTicks, caps, ctx);
+    { 108-111: what a shell needs from the kernel (proc_syscalls.pas) }
+    108: Proc_SysInfo(Cardinal(Ctx_GetArg(ctx, 1)), currentTicks, ctx);
+    109: Proc_Spawn(id, caps, ctx);
+    110: Proc_Power(Cardinal(Ctx_GetArg(ctx, 1)), caps, ctx);
+    111: Proc_Logout(id, ctx);
 
     { 89: my UID }
     89: Ctx_SetRet(ctx, Sched_GetThreadUID(id));
@@ -481,7 +518,9 @@ begin
     92:
       begin
         pidArg := Ctx_GetArg(ctx, 1);
-        if Cardinal(pidArg) < Cardinal(Sched_GetThreadCount) then
+        if Cardinal(pidArg) = $FFFFFFFF then
+          Ctx_SetRet(ctx, Sched_GetThreadGID(id))   { all ones = myself }
+        else if Cardinal(pidArg) < Cardinal(Sched_GetThreadCount) then
           Ctx_SetRet(ctx, Sched_GetThreadGID(Integer(Cardinal(pidArg))))
         else
           Ctx_SetRet(ctx, 9999);
@@ -489,9 +528,6 @@ begin
 
     { 93: set GID }
     93: Ctx_SetRet(ctx, Disp_SetGID(id, Cardinal(Ctx_GetArg(ctx, 1))));
-
-    { 94: sudo }
-    94: Sudo_Handle(id, ctx);
 
     { 96: RTC seconds }
     96: Ctx_SetRet(ctx, Hal_WallClockSeconds);

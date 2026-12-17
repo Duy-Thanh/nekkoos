@@ -377,10 +377,10 @@ begin
   FillWide(@NameMyPc[0], 'My PC');
   FillWide(@NameSettings[0], 'Settings');
   FillWide(@TextStart[0], 'START');
-  FillWide(@CmdShell[0], 'daemon SHELL.EXE');
-  FillWide(@CmdTop[0], 'daemon TOP.EXE');
-  FillWide(@CmdMyPc[0], 'daemon MYPC.EXE');
-  FillWide(@CmdSetting[0], 'daemon SETTING.EXE');
+  FillWide(@CmdShell[0], 'SHELL.EXE');
+  FillWide(@CmdTop[0], 'TOP.EXE');
+  FillWide(@CmdMyPc[0], 'MYPC.EXE');
+  FillWide(@CmdSetting[0], 'SETTING.EXE');
 
   { 1. Fill the backdrop. }
   i := 0;
@@ -442,22 +442,22 @@ begin
             begin
               if (clickY >= ICON_Y + ICON_ROW0) and (clickY <= ICON_Y + ICON_ROW0 + ICON_HIT_MAX) then
               begin
-                App_RunCmd(@CmdShell[0], 0);
+                App_Spawn(@CmdShell[0], True);
                 iconClicked := True;
               end
               else if (clickY >= ICON_Y + ICON_ROW1) and (clickY <= ICON_Y + ICON_ROW1 + ICON_HIT_MAX) then
               begin
-                App_RunCmd(@CmdTop[0], 0);
+                App_Spawn(@CmdTop[0], True);
                 iconClicked := True;
               end
               else if (clickY >= ICON_Y + ICON_ROW2) and (clickY <= ICON_Y + ICON_ROW2 + ICON_HIT_MAX) then
               begin
-                App_RunCmd(@CmdMyPc[0], 0);
+                App_Spawn(@CmdMyPc[0], True);
                 iconClicked := True;
               end
               else if (clickY >= ICON_Y + ICON_ROW3) and (clickY <= ICON_Y + ICON_ROW3 + ICON_HIT_MAX) then
               begin
-                App_RunCmd(@CmdSetting[0], 0);
+                App_Spawn(@CmdSetting[0], True);
                 iconClicked := True;
               end;
             end;

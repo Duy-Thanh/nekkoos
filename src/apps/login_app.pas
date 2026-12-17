@@ -608,8 +608,7 @@ begin
         be working in a directory the user may not be able to read. }
       ChangeDirectoryIPC(W('\'));
 
-      StringToSharedBuffer(W('run SHELL.EXE'), SharedCmdBuffer);
-      App_RunCmd(SharedCmdBuffer, 0);
+      App_Spawn(W('SHELL.EXE'), False);
 
       { Privileges are gone; now actually enter the home directory, so the
         rights are proven rather than assumed. A failure here is not fatal. }

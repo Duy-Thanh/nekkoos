@@ -36,7 +36,7 @@ make test        # smoke + extra + hwcheck
 src/
   boot/            # boot.pas (UEFI bootloader), boot_io.asm
   kernel/pas/      # kernel generic: scheduler, ipc_kernel, heap, pmm, fat16_kernel, ata_kernel,
-                   #   syscall_dispatch, kernel_main, console, sudo_dispatch, internal_shell, elf_loader ...
+                   #   syscall_dispatch, kernel_main, console, sudo_dispatch, proc_syscalls, elf_loader ...
   arch/
     arch_interface.pas   # Pascal khai báo Arch_* primitives (implement trong Hardware.asm)
     hal/                 # interface HAL (arch-agnostic): interrupt, mmu, platform, timer
@@ -148,7 +148,7 @@ Con trỏ hàm do firmware/asm cấp đọc ra rồi ép sang kiểu thủ tục
 | Heap.cs / IPC.cs / PMM.cs | `heap.pas` / `ipc_kernel.pas` (+`ipc.pas`) / `pmm.pas` |
 | Power.cs / PCI.cs | `drivers/power.pas` / `drivers/pci.pas` |
 | KeyboardDriver.cs / MouseDriver.cs | `drivers/input_drv.pas` |
-| Sudo.cs / InternalShell.cs / PELoader.cs | `sudo_dispatch.pas` / `internal_shell.pas` / `elf_loader.pas` |
+| Sudo.cs / InternalShell.cs / PELoader.cs | `sudo_dispatch.pas` / `proc_syscalls.pas` / `elf_loader.pas` |
 | Boot.cs | `boot/boot.pas` |
 | acpi.cs / API.cs | `apps/acpi_app.pas` / `apps/app_api.pas` |
 
@@ -238,13 +238,13 @@ Không có vDSO, không có địa chỉ kernel trong app. Cổng I/O là `in`/`
 | 52 | RedirectTerminal | root |
 | 60 | AcquireAtaHw |  |
 | 61 | ReleaseAtaHw |  |
-| 88 | RunCmd | shell trong kernel |
+| 88 | (đã bỏ) | kernel không còn phân tích dòng lệnh; xem 108-111 |
 | 89 | GetUID |  |
 | 90 | GetThreadUID |  |
 | 91 | SetUID |  |
 | 92 | GetThreadGID |  |
 | 93 | SetGID |  |
-| 94 | SudoRun |  |
+| 94 | (đã bỏ) | sudo nay do `auth_app` (Ring 3) làm; xem 112/113 |
 | 96 | GetUptime | giây theo đồng hồ (`Hal_WallClockSeconds`) |
 | 97 | Sleep | ms |
 | 98 | Yield |  |
@@ -257,6 +257,12 @@ Không có vDSO, không có địa chỉ kernel trong app. Cổng I/O là `in`/`
 | 105 | IpcCall | gửi (đích, loại, payload) rồi **chặn** đến khi đích trả lời hoặc 5 s; trả 1 nếu đã gửi, 0 nếu bị từ chối |
 | 106 | IpcReply | (client, giá trị): chỉ thread mà client đã gọi mới trả lời được; trả 1/0 |
 | 107 | IpcCallResult | sau 105: 1 và câu trả lời ở kết quả 2, hoặc 0 nếu hết giờ |
+| 108 | SysInfo | (loại): 0 MiB trống, 1 uptime ms (trả về); 2 in danh sách PCI; 3 in đồng hồ phần cứng |
+| 109 | Spawn | (tên UTF-16, cờ bit 0 = daemon): chạy chương trình từ ổ đĩa; daemon cần `CAP_SPAWN_DAEMON` |
+| 110 | Power | 0 tắt máy, 1 khởi động lại; cần `CAP_POWER` |
+| 111 | Logout | kết thúc phiên, hiện lại màn hình đăng nhập |
+| 112 | Elevate | (tid): nâng thread lên root; chỉ thread có `CAP_AUTHORITY` (AUTH.EXE) |
+| 113 | Unelevate | (uid, gid, caps): trả quyền; chỉ thread đang bị nâng |
 | 399 | ResetCursor |  |
 
 ### 4.3 Syscall dispatch flow
@@ -616,6 +622,7 @@ python3 test/automation/smoke_test.py    # 10 bước: boot → login → ls →
 python3 test/automation/extra_test.py    # 19 bước: builtin kernel (uname/help/mem/uptime/date/pci/unknown), mkdir/rmdir,
                                          #   sudo end-to-end (mkdir/ls/rmdir + sai mật khẩu), REBOOT thật, SHUTDOWN thật (QEMU thoát)
 python3 test/automation/hwcheck_test.py  # boot KHÔNG có fw_cfg key: phải dừng ở cổng xác thực, gõ key thì boot tiếp
+python3 test/automation/bundle_test.py   # boot bundle: bản sạch boot được, bản sửa 1 byte bị từ chối
 ./verify_pascal_link.sh                  # không .cs, không RTTI, đủ entry point
 ```
 
