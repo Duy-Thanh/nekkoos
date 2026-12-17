@@ -99,6 +99,7 @@ procedure App_Logout;
 function  App_GetThreadUID(targetTid: Cardinal): Cardinal;
 procedure App_SetUID(uid: Cardinal);
 function  App_GetUID: Cardinal;
+function  App_ThreadSerial(tid: Cardinal): QWord;
 function  App_GetGID: Cardinal;
 procedure App_Yield;
 procedure App_WaitIPC;
@@ -363,6 +364,7 @@ function  App_GetProcessInfoRaw(tid: Cardinal; buf: Pointer): LongInt; begin App
 function  App_GetThreadUID(targetTid: Cardinal): Cardinal; begin App_GetThreadUID := S_GetThreadUID(targetTid); end;
 procedure App_SetUID(uid: Cardinal);                 begin S_SetUID(uid); end;
 function  App_GetUID: Cardinal;                      begin App_GetUID := S_GetUID; end;
+function  App_ThreadSerial(tid: Cardinal): QWord;   begin App_ThreadSerial := Sys(114, tid, 0, 0, 0); end;
 function  App_GetGID: Cardinal;                      begin App_GetGID := Cardinal(Sys(92, $FFFFFFFF, 0, 0, 0)); end;
 procedure App_Yield;                                 begin S_Yield; end;
 procedure App_WaitIPC;                               begin S_WaitIPC; end;

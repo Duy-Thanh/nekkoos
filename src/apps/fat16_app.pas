@@ -152,8 +152,14 @@ const
   FS_CHOWN_RESULT  = 61;
   FS_CWD_COPY_REQ  = 62;   { payload = thread id: give it a copy of my working directory }
   FS_CWD_COPY_RESULT = 63; { payload = 1 done, 0 refused }
-  CWD_SLOTS        = 32;
-  CWD_NONE         = $FFFFFFFF;
+  FS_OPEN_REQ      = 64;   { set up my private window; reply payload = its address in my space, 0 = no room }
+  FS_OPEN_RESULT   = 65;
+
+  { Every client owns a window of CLIENT_WINDOW_PAGES pages shared with this
+    daemon (see TClientWindow) and a working directory. The table is bounded;
+    a full table refuses new clients rather than evicting a live one. }
+  CLIENT_SLOTS         = 64;
+  CLIENT_WINDOW_PAGES  = 4;
 
   FS_SIGTERM       = $DEAD;
 
@@ -186,6 +192,16 @@ type
     FatRequestName:     array[0..4095] of Byte;
     FatResponseData:    array[0..8191] of Byte;
     AtaRawBuffer:       array[0..4095] of Byte;
+  end;
+
+  { A client's private window. Same offsets the old global window had, so
+    every client keeps addressing its command line, request name and response
+    data where it always did. Four pages, shared with exactly one client. }
+  PClientWindow = ^TClientWindow;
+  TClientWindow = packed record
+    ShellCommandBuffer: array[0..4095] of Byte;
+    FatRequestName:     array[0..4095] of Byte;
+    FatResponseData:    array[0..8191] of Byte;
   end;
 
   { One page of scratch space taken at startup. Everything the handlers
@@ -274,7 +290,10 @@ var
   { PID of the ATA daemon, resolved once at startup. }
   AtaPid: Cardinal = 0;
 
-  Fat_SharedMem: PSharedMemoryBlock = nil;
+  { Window of the client being served (a slot of ClientTable). }
+  Fat_SharedMem: PClientWindow = nil;
+  { The window shared with the ATA daemon: sector staging only. }
+  AtaWin:        PSharedMemoryBlock = nil;
   SharedAddr:    QWord = 0;
 
   { Deferred messages. Fat_PendingQueue is the one page the kernel handed us;
@@ -295,16 +314,10 @@ var
   RootDirLba:      Cardinal = 0;
   FirstDataSector: Cardinal = 0;
   RootDirSectors:  Cardinal = 0;
-  { CurrentDirCluster is the working directory of the client being served
-    right now. Each client keeps its own: the main loop stores it back and
-    loads the next client's when the sender changes. A client with no entry
-    starts at the root. Table is round-robin, so the oldest entry is the one
-    lost when more than CWD_SLOTS clients are active. }
+  { Working directory of the client being served right now; it belongs to
+    ClientTable[ActiveClient] and is written back when the sender changes. }
   CurrentDirCluster: Word = 0;
-  CwdOwner: array[0..CWD_SLOTS - 1] of Cardinal;
-  CwdValue: array[0..CWD_SLOTS - 1] of Word;
-  CwdNext: LongInt = 0;
-  CwdActiveOwner: Cardinal = CWD_NONE;   { client whose cwd is loaded }
+  ActiveClient: LongInt = -1;
 
   { The one file that must not inherit the public read granted to ownerless
     system binaries: it holds the password salt and hash. build.sh always
@@ -390,38 +403,130 @@ begin
     App_Print(W('[WARN] FAT Server PendingQueue OVERFLOW!'#13#10));
 end;
 
-{ Per-client working directories (see CurrentDirCluster). }
-function CwdSlotOf(client: Cardinal): LongInt;
+{ ---------------------------------------------------------------------
+  Clients. One entry per process that talks to this daemon, keyed by thread
+  slot AND serial number: a slot is reused by later processes, the serial is
+  not, so a new process can never inherit the window or directory of a dead
+  one. An entry may exist before its owner opens a window (the launcher hands
+  a child its directory first); Win is nil until then.
+  --------------------------------------------------------------------- }
+type
+  TClient = record
+    Used:     Boolean;
+    Tid:      Cardinal;
+    Serial:   QWord;
+    Cwd:      Word;
+    Win:      PClientWindow;   { this daemon's view of the shared window }
+    WinAddr:  QWord;           { the client's view of it }
+  end;
+
+var
+  ClientTable: array[0..CLIENT_SLOTS - 1] of TClient;
+
+procedure ReleaseClient(i: LongInt);
+begin
+  if ClientTable[i].Win <> nil then
+    App_FreeMem(QWord(ClientTable[i].Win), CLIENT_WINDOW_PAGES);
+  ClientTable[i].Win := nil;
+  ClientTable[i].Used := False;
+  if ActiveClient = i then ActiveClient := -1;
+end;
+
+{ Slot of the live process behind (tid), or -1. A slot whose owner is gone is
+  released on the way. }
+function FindClient(tid: Cardinal): LongInt;
 var i: LongInt;
 begin
-  CwdSlotOf := -1;
-  for i := 0 to CWD_SLOTS - 1 do
-    if CwdOwner[i] = client then begin CwdSlotOf := i; Exit; end;
+  FindClient := -1;
+  for i := 0 to CLIENT_SLOTS - 1 do
+    if ClientTable[i].Used and (ClientTable[i].Tid = tid) then
+    begin
+      if ClientTable[i].Serial = App_ThreadSerial(tid) then FindClient := i
+      else ReleaseClient(i);
+      Exit;
+    end;
 end;
 
-procedure StoreCwd(client: Cardinal; cluster: Word);
-var s: LongInt;
+{ Drop every entry whose process has exited. }
+procedure ReapClients;
+var i: LongInt;
 begin
-  s := CwdSlotOf(client);
-  if s < 0 then
+  for i := 0 to CLIENT_SLOTS - 1 do
+    if ClientTable[i].Used and
+       (ClientTable[i].Serial <> App_ThreadSerial(ClientTable[i].Tid)) then
+      ReleaseClient(i);
+end;
+
+{ Entry for (tid), created if needed. -1 when the table is full of live
+  processes. }
+function EnsureClient(tid: Cardinal): LongInt;
+var i, slot, pass: LongInt;
+begin
+  slot := FindClient(tid);
+  if slot >= 0 then begin EnsureClient := slot; Exit; end;
+  for pass := 0 to 1 do
   begin
-    s := CwdNext;
-    CwdNext := (CwdNext + 1) mod CWD_SLOTS;
-    CwdOwner[s] := client;
+    for i := 0 to CLIENT_SLOTS - 1 do
+      if not ClientTable[i].Used then
+      begin
+        ClientTable[i].Used := True;
+        ClientTable[i].Tid := tid;
+        ClientTable[i].Serial := App_ThreadSerial(tid);
+        ClientTable[i].Cwd := 0;
+        ClientTable[i].Win := nil;
+        ClientTable[i].WinAddr := 0;
+        EnsureClient := i;
+        Exit;
+      end;
+    ReapClients;
   end;
-  CwdValue[s] := cluster;
+  EnsureClient := -1;
 end;
 
-{ Called whenever a request arrives: park the previous client's directory,
-  load this client's (root if it has none). }
-procedure SwitchCwd(client: Cardinal);
-var s: LongInt;
+{ Make `client` the one being served: park the previous client's directory,
+  load this one's, point Fat_SharedMem at its window. False when it has no
+  window (never opened one), in which case nothing is served. }
+function SelectClient(client: Cardinal): Boolean;
+var slot: LongInt;
 begin
-  if CwdActiveOwner = client then Exit;
-  if CwdActiveOwner <> CWD_NONE then StoreCwd(CwdActiveOwner, CurrentDirCluster);
-  s := CwdSlotOf(client);
-  if s < 0 then CurrentDirCluster := 0 else CurrentDirCluster := CwdValue[s];
-  CwdActiveOwner := client;
+  SelectClient := False;
+  slot := FindClient(client);
+  if (slot < 0) or (ClientTable[slot].Win = nil) then Exit;
+  if slot <> ActiveClient then
+  begin
+    if ActiveClient >= 0 then ClientTable[ActiveClient].Cwd := CurrentDirCluster;
+    CurrentDirCluster := ClientTable[slot].Cwd;
+    ActiveClient := slot;
+  end;
+  Fat_SharedMem := ClientTable[slot].Win;
+  SelectClient := True;
+end;
+
+{ FS_OPEN_REQ: give the client its private window (created once). }
+procedure HandleOpen(client: Cardinal);
+var
+  slot: LongInt;
+  mine, theirs: QWord;
+begin
+  slot := EnsureClient(client);
+  if slot < 0 then
+  begin
+    App_SendIPC(client, FS_OPEN_RESULT, 0);
+    Exit;
+  end;
+  if ClientTable[slot].Win = nil then
+  begin
+    theirs := 0;
+    mine := App_CreateSharedBuffer(client, CLIENT_WINDOW_PAGES, theirs);
+    if mine = 0 then
+    begin
+      App_SendIPC(client, FS_OPEN_RESULT, 0);
+      Exit;
+    end;
+    ClientTable[slot].Win := PClientWindow(Pointer(mine));
+    ClientTable[slot].WinAddr := theirs;
+  end;
+  App_SendIPC(client, FS_OPEN_RESULT, ClientTable[slot].WinAddr);
 end;
 
 procedure ReadSectorIPC(lba: Cardinal; buffer: PByte);
@@ -444,7 +549,7 @@ begin
         if res.MsgType = ATA_IPC_READ_DONE then
         begin
           for i := 0 to SECTOR_SIZE - 1 do
-            buffer[i] := Fat_SharedMem^.AtaRawBuffer[i];
+            buffer[i] := AtaWin^.AtaRawBuffer[i];
           Break;
         end
         else if res.MsgType = ATA_IPC_ERROR then
@@ -485,7 +590,7 @@ begin
   end;
 
   for i := 0 to SECTOR_SIZE - 1 do
-    Fat_SharedMem^.AtaRawBuffer[i] := buffer[i];
+    AtaWin^.AtaRawBuffer[i] := buffer[i];
   App_SendIPC(AtaPid, ATA_IPC_WRITE, lba);
   retryCount := 0;
 
@@ -509,7 +614,7 @@ begin
             Break;
           end;
           for i := 0 to SECTOR_SIZE - 1 do
-            Fat_SharedMem^.AtaRawBuffer[i] := buffer[i];
+            AtaWin^.AtaRawBuffer[i] := buffer[i];
           App_SendIPC(AtaPid, ATA_IPC_WRITE, lba);
         end;
       end
@@ -1911,6 +2016,8 @@ var
   msg: TMessage;
   hasMsg: Boolean;
   msgType: Cardinal;
+  copyOk: Boolean;
+  copySlot: LongInt;
   client: Cardinal;
   callerUID: Cardinal;
   callerGID: Cardinal;
@@ -2026,13 +2133,8 @@ begin
 
   PendingHead := 0;
   PendingTail := 0;
-  CwdNext := 0;
-  while CwdNext < CWD_SLOTS do
-  begin
-    CwdOwner[CwdNext] := CWD_NONE;
-    Inc(CwdNext);
-  end;
-  CwdNext := 0;
+  for copySlot := 0 to CLIENT_SLOTS - 1 do ClientTable[copySlot].Used := False;
+  ActiveClient := -1;
 
   { 32 levels x 512 bytes for the RM -RF walk. }
   RecursePool := PByte(Pointer(App_AllocMem(4)));
@@ -2044,8 +2146,8 @@ begin
   end;
 
   SharedAddr := App_GetSharedMem;
-  Fat_SharedMem := PSharedMemoryBlock(Pointer(SharedAddr));
-  if Fat_SharedMem = nil then
+  AtaWin := PSharedMemoryBlock(Pointer(SharedAddr));
+  if AtaWin = nil then
   begin
     App_Print(W('[!] FATAL: Failed to get shared memory in FAT16 Driver!'#13#10));
     App_Exit;
@@ -2120,9 +2222,18 @@ begin
 
     client    := msg.Sender;
     msgType   := msg.MsgType;
-    SwitchCwd(client);
     callerUID := App_GetThreadUID(client);
     callerGID := App_GetThreadGID(client);
+
+    { A client first asks for its private window; nothing else is served
+      until it has one. }
+    if msgType = FS_OPEN_REQ then
+    begin
+      HandleOpen(client);
+      Continue;
+    end;
+    if (msgType <> FS_SIGTERM) and (not SelectClient(client)) then
+      Continue;
 
     { ---------------------------------------------------------------
       READ (30)
@@ -2477,17 +2588,23 @@ begin
       --------------------------------------------------------------- }
     else if msgType = FS_CWD_COPY_REQ then
     begin
-      { Only to a thread of the same account (or from root): the launcher
-        uses this to hand its new child the directory it was started in. }
-      if (msg.Payload < QWord(CWD_NONE)) and
-         (App_GetThreadUID(Cardinal(msg.Payload)) <> 9999) and
+      { Only to a process of the same account (or from root): the launcher
+        hands its new child the directory it was started in. The child may
+        not have opened its window yet; the entry is created for it. }
+      copyOk := False;
+      if (msg.Payload < QWord($FFFFFFFF)) and
+         (App_ThreadSerial(Cardinal(msg.Payload)) <> 0) and
          ((callerUID = 0) or (App_GetThreadUID(Cardinal(msg.Payload)) = callerUID)) then
       begin
-        StoreCwd(Cardinal(msg.Payload), CurrentDirCluster);
-        App_SendIPC(client, FS_CWD_COPY_RESULT, 1);
-      end
-      else
-        App_SendIPC(client, FS_CWD_COPY_RESULT, 0);
+        copySlot := EnsureClient(Cardinal(msg.Payload));
+        if copySlot >= 0 then
+        begin
+          ClientTable[copySlot].Cwd := CurrentDirCluster;
+          copyOk := True;
+        end;
+      end;
+      if copyOk then App_SendIPC(client, FS_CWD_COPY_RESULT, 1)
+      else App_SendIPC(client, FS_CWD_COPY_RESULT, 0);
     end
 
     else if msgType = FS_CD_REQ then

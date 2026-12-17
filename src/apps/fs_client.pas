@@ -19,6 +19,11 @@ unit fs_client;
 
 interface
 
+{ This process's private window shared with the file server (command line,
+  request name and response data; see TClientWindow in fat16_app.pas). Set up
+  on first use; nil when the server is missing or has no room. }
+function Fs_Window: Pointer;
+
 { Start `name` from the volume. False when it could not be read or started. }
 function Fs_Spawn(name: PWord; background: Boolean): Boolean;
 
@@ -39,8 +44,41 @@ const
 
   MAX_IMAGE = 1024 * 1024;
 
+  IPC_OPEN_REQ      = 64;
+  IPC_OPEN_RESULT   = 65;
+  OPEN_WAIT_MS      = 10000;
+
 var
   Msg: array[0..2] of QWord;
+  Window: Pointer = nil;
+
+function Fs_Window: Pointer;
+var
+  pid: LongInt;
+  deadline: QWord;
+begin
+  if Window <> nil then begin Fs_Window := Window; Exit; end;
+  Fs_Window := nil;
+  pid := App_GetPIDByName(W('FAT16.EXE'));
+  if pid = -1 then Exit;
+  App_SendIPC(Cardinal(pid), IPC_OPEN_REQ, 0);
+  deadline := App_SysInfo(1) + OPEN_WAIT_MS;
+  while App_SysInfo(1) < deadline do
+  begin
+    if App_ReceiveIPC(@Msg[0]) = 1 then
+    begin
+      if (App_MsgSender(@Msg[0]) = Cardinal(pid)) and
+         (App_MsgType(@Msg[0]) = IPC_OPEN_RESULT) then
+      begin
+        Window := Pointer(App_MsgPayload(@Msg[0]));
+        Fs_Window := Window;
+        Exit;
+      end;
+      Continue;
+    end;
+    App_WaitIPC;
+  end;
+end;
 
 function Fs_Spawn(name: PWord; background: Boolean): Boolean;
 var
@@ -54,7 +92,7 @@ var
 begin
   Fs_Spawn := False;
   pid := App_GetPIDByName(W('FAT16.EXE'));
-  shared := PByte(App_GetSharedMem);
+  shared := PByte(Fs_Window);
   if (pid = -1) or (shared = nil) then
   begin
     App_Print(W('[!] File server not available.'#10));

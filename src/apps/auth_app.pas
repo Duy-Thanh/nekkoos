@@ -31,7 +31,7 @@ procedure AppMain; cdecl;
 
 implementation
 
-uses app_api, libc, kstring, kerncrypto;
+uses app_api, fs_client, libc, kstring, kerncrypto;
 
 const
   OFF_REQ_NAME    = 4096;
@@ -58,6 +58,7 @@ var
   Msg: array[0..2] of QWord;
 
   SlotClient: array[0..SLOTS - 1] of Integer;
+  SlotSerial: array[0..SLOTS - 1] of QWord;   { process the slot was made for }
   SlotMine: array[0..SLOTS - 1] of QWord;     { address in this process }
   SlotTheirs: array[0..SLOTS - 1] of QWord;   { address in the client }
   NextSlot: Integer = 0;
@@ -310,12 +311,26 @@ begin
   end;
 end;
 
+procedure FreeSlot(s: Integer);
+begin
+  App_FreeMem(SlotMine[s], 1);
+  SlotClient[s] := -1;
+end;
+
+{ Slot of the live process behind thread `client`. A slot left by an earlier
+  process that had the same thread id is released, never reused: the new
+  process has no such buffer mapped. }
 function FindSlot(client: Integer): Integer;
 var i: Integer;
 begin
   FindSlot := -1;
   for i := 0 to SLOTS - 1 do
-    if SlotClient[i] = client then begin FindSlot := i; Exit; end;
+    if SlotClient[i] = client then
+    begin
+      if SlotSerial[i] = App_ThreadSerial(Cardinal(client)) then FindSlot := i
+      else FreeSlot(i);
+      Exit;
+    end;
 end;
 
 procedure DoOpen(client: Cardinal);
@@ -335,9 +350,12 @@ begin
     App_Reply(client, 0);
     Exit;
   end;
+  { Round-robin; the slot being taken may still belong to someone. }
   s := NextSlot;
   NextSlot := (NextSlot + 1) mod SLOTS;
+  if SlotClient[s] >= 0 then FreeSlot(s);
   SlotClient[s] := Integer(client);
+  SlotSerial[s] := App_ThreadSerial(client);
   SlotMine[s] := mine;
   SlotTheirs[s] := theirs;
   App_Reply(client, theirs);
@@ -381,7 +399,7 @@ var
 begin
   AppApi_Init;
   for i := 0 to SLOTS - 1 do SlotClient[i] := -1;
-  SharedMem := Pointer(App_GetSharedMem);
+  SharedMem := Fs_Window;
   pid := App_GetPIDByName(W('FAT16.EXE'));
   if pid = -1 then
   begin

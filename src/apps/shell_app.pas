@@ -563,7 +563,7 @@ begin
     end;
   end;
 
-  SharedMem := Pointer(App_GetSharedMem);
+  SharedMem := Fs_Window;
 
   ShellPrint(W(#10'======================================================='#10 +
                '           NEKKO OS USERLAND SHELL (RING 3)'#10 +

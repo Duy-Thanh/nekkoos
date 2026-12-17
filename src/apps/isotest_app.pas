@@ -49,6 +49,8 @@ var
   b: Byte;
   pid: LongInt;
   answer: QWord;
+  i: Integer;
+  digit: array[0..1] of Word;
 begin
   AppApi_Init;
   App_Print(W('isotest ready'#10));
@@ -119,6 +121,37 @@ begin
             App_Print(W('isotest: OK call timed out'#10))
           else
             App_Print(W('isotest: BAD unanswered call returned'#10));
+        end;
+      end;
+    'd':
+      begin
+        { The window shared by the disk daemons maps raw sector data. A
+          program without the disk rights must not get it, root or not. }
+        App_DropCaps(0);
+        if App_GetSharedMem = 0 then
+          App_Print(W('isotest: OK disk window refused'#10))
+        else
+          App_Print(W('isotest: BAD got the disk window'#10));
+      end;
+    's':
+      begin
+        { A process serial is never reused; the thread slot may be. }
+        pid := App_GetPIDByName(W('isotest.exe'));
+        if pid < 0 then
+          App_Print(W('isotest: BAD no own slot'#10))
+        else
+        begin
+          answer := App_ThreadSerial(Cardinal(pid));
+          App_Print(W('isotest: serial='));
+          for i := 15 downto 0 do
+          begin
+            digit[0] := Word(Ord('0') + ((answer shr (i * 4)) and 15));
+            if digit[0] > Ord('9') then digit[0] := digit[0] + 7;
+            App_Print(@digit[0]);
+          end;
+          App_Print(W(#10));
+          if App_ThreadSerial(60000) <> 0 then
+            App_Print(W('isotest: BAD serial for a slot that does not exist'#10));
         end;
       end;
     'p':

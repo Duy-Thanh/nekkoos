@@ -51,7 +51,7 @@ const
   { Weight of a kernel task in the fair scheduler; same as an ordinary app. }
   SCHED_KERNEL_TASK_PRIORITY = 5;
 
-  { 64 pages for the thread table (256 x 656 B needs 41), 4 for a stack.
+  { 64 pages for the thread table (256 x 672 B needs 41), 4 for a stack.
     Stacks are counted in QWord slots: 2048 = 16 KiB. }
   SCHED_THREADS_PAGES = 64;
   SCHED_STACK_PAGES   = 4;
@@ -119,6 +119,8 @@ function  Sched_CreateUserTask(entryPoint, appPml4: QWord;
   imagePages: Cardinal; priority: Byte): Integer;
 
 function  Sched_GetThreadWaitingOn(index: Integer): Cardinal;
+{ Unique per process, 0 when the slot holds no live process. }
+function  Sched_GetThreadSerial(index: Integer): QWord;
 procedure Sched_SetThreadWaitingOn(index: Integer; v: Cardinal);
 function  Sched_GetThreadReply(index: Integer): QWord;
 procedure Sched_SetThreadReply(index: Integer; v: QWord);
@@ -237,6 +239,12 @@ type
     Caps:           QWord;   { rights, see caps.pas; took 8 of the former padding }
     Padding3:       array[0..2] of Byte;
     FpuState:       array[0..511] of Byte;
+    { Appended after FpuState so no offset above moves. Serial identifies one
+      process for its whole life: a thread-table slot is reused, the serial
+      never is. 0 = no live process. The second field keeps the record a
+      multiple of 16 bytes, which FXSAVE needs for FpuState of every slot. }
+    Serial:         QWord;
+    Padding4:       QWord;
   end;
   PThread = ^TThread;
 
@@ -264,6 +272,9 @@ var
   St: TSchedState = (
     Threads: nil; ThreadCount: 0; Ready: False; ForegroundTask: -1;
     CurrentIds: nil; IdleIds: nil; DyingIds: nil; SystemTicks: 0);
+
+  { Source of Thread.Serial; only touched with the scheduler lock held. }
+  NextSerial: QWord = 0;
 
   { Handles published by the C# side. See Sched_SetIpcQueue / Sched_SetIdleLoop. }
   IpcQueue:      Pointer = nil;
@@ -955,6 +966,9 @@ begin
 
   s.Threads[id].WaitingOn := 0;
   s.Threads[id].ReplyValue := 0;
+  s.Threads[id].Elevated := 0;
+  Inc(NextSerial);
+  s.Threads[id].Serial := NextSerial;
 
   { Rights: an explicit grant, or the creator's own. Never more than that. }
   if (grant and CAPS_INHERIT) <> 0 then
@@ -1072,6 +1086,7 @@ begin
     tables; freeing it again here would be a double free. }
   s.Threads[id].SharedMemPhys := 0;
   s.Threads[id].SharedMemVirt := 0;
+  s.Threads[id].Serial := 0;
 
   isSelf    := (id = s.CurrentIds[coreId]);
   dyingPml4 := 0;
@@ -1244,6 +1259,12 @@ procedure Sched_SetThreadPhantomDead(index: Integer; v: Byte);
 var t: PThread;
 begin
   if ThreadAt(index, t) then t^.IsPhantomDead := v;
+end;
+
+function Sched_GetThreadSerial(index: Integer): QWord;
+var t: PThread;
+begin
+  if ThreadAt(index, t) then Result := t^.Serial else Result := 0;
 end;
 
 function Sched_GetThreadWaitingOn(index: Integer): Cardinal;
