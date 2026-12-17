@@ -150,6 +150,10 @@ const
   FS_CHMOD_RESULT  = 59;
   FS_CHOWN_REQ     = 60;   { path \0 uid : gid }
   FS_CHOWN_RESULT  = 61;
+  FS_CWD_COPY_REQ  = 62;   { payload = thread id: give it a copy of my working directory }
+  FS_CWD_COPY_RESULT = 63; { payload = 1 done, 0 refused }
+  CWD_SLOTS        = 32;
+  CWD_NONE         = $FFFFFFFF;
 
   FS_SIGTERM       = $DEAD;
 
@@ -291,7 +295,16 @@ var
   RootDirLba:      Cardinal = 0;
   FirstDataSector: Cardinal = 0;
   RootDirSectors:  Cardinal = 0;
+  { CurrentDirCluster is the working directory of the client being served
+    right now. Each client keeps its own: the main loop stores it back and
+    loads the next client's when the sender changes. A client with no entry
+    starts at the root. Table is round-robin, so the oldest entry is the one
+    lost when more than CWD_SLOTS clients are active. }
   CurrentDirCluster: Word = 0;
+  CwdOwner: array[0..CWD_SLOTS - 1] of Cardinal;
+  CwdValue: array[0..CWD_SLOTS - 1] of Word;
+  CwdNext: LongInt = 0;
+  CwdActiveOwner: Cardinal = CWD_NONE;   { client whose cwd is loaded }
 
   { The one file that must not inherit the public read granted to ownerless
     system binaries: it holds the password salt and hash. build.sh always
@@ -375,6 +388,40 @@ begin
   end
   else
     App_Print(W('[WARN] FAT Server PendingQueue OVERFLOW!'#13#10));
+end;
+
+{ Per-client working directories (see CurrentDirCluster). }
+function CwdSlotOf(client: Cardinal): LongInt;
+var i: LongInt;
+begin
+  CwdSlotOf := -1;
+  for i := 0 to CWD_SLOTS - 1 do
+    if CwdOwner[i] = client then begin CwdSlotOf := i; Exit; end;
+end;
+
+procedure StoreCwd(client: Cardinal; cluster: Word);
+var s: LongInt;
+begin
+  s := CwdSlotOf(client);
+  if s < 0 then
+  begin
+    s := CwdNext;
+    CwdNext := (CwdNext + 1) mod CWD_SLOTS;
+    CwdOwner[s] := client;
+  end;
+  CwdValue[s] := cluster;
+end;
+
+{ Called whenever a request arrives: park the previous client's directory,
+  load this client's (root if it has none). }
+procedure SwitchCwd(client: Cardinal);
+var s: LongInt;
+begin
+  if CwdActiveOwner = client then Exit;
+  if CwdActiveOwner <> CWD_NONE then StoreCwd(CwdActiveOwner, CurrentDirCluster);
+  s := CwdSlotOf(client);
+  if s < 0 then CurrentDirCluster := 0 else CurrentDirCluster := CwdValue[s];
+  CwdActiveOwner := client;
 end;
 
 procedure ReadSectorIPC(lba: Cardinal; buffer: PByte);
@@ -1979,6 +2026,13 @@ begin
 
   PendingHead := 0;
   PendingTail := 0;
+  CwdNext := 0;
+  while CwdNext < CWD_SLOTS do
+  begin
+    CwdOwner[CwdNext] := CWD_NONE;
+    Inc(CwdNext);
+  end;
+  CwdNext := 0;
 
   { 32 levels x 512 bytes for the RM -RF walk. }
   RecursePool := PByte(Pointer(App_AllocMem(4)));
@@ -2066,6 +2120,7 @@ begin
 
     client    := msg.Sender;
     msgType   := msg.MsgType;
+    SwitchCwd(client);
     callerUID := App_GetThreadUID(client);
     callerGID := App_GetThreadGID(client);
 
@@ -2420,6 +2475,21 @@ begin
     { ---------------------------------------------------------------
       CD (36)
       --------------------------------------------------------------- }
+    else if msgType = FS_CWD_COPY_REQ then
+    begin
+      { Only to a thread of the same account (or from root): the launcher
+        uses this to hand its new child the directory it was started in. }
+      if (msg.Payload < QWord(CWD_NONE)) and
+         (App_GetThreadUID(Cardinal(msg.Payload)) <> 9999) and
+         ((callerUID = 0) or (App_GetThreadUID(Cardinal(msg.Payload)) = callerUID)) then
+      begin
+        StoreCwd(Cardinal(msg.Payload), CurrentDirCluster);
+        App_SendIPC(client, FS_CWD_COPY_RESULT, 1);
+      end
+      else
+        App_SendIPC(client, FS_CWD_COPY_RESULT, 0);
+    end
+
     else if msgType = FS_CD_REQ then
     begin
       sharedName := PWord(@Fat_SharedMem^.FatRequestName[0]);

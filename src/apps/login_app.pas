@@ -71,6 +71,8 @@ const
 
   IPC_CD_REQ       = 36;
   IPC_CD_REPLY     = 37;
+  IPC_CWD_COPY_REQ = 62;    { give another thread a copy of my working directory }
+  IPC_CWD_COPY_REPLY = 63;
 
   IPC_MKDIRAS_REQ  = 56;    { mkdir with an explicit owner }
   IPC_MKDIRAS_REPLY = 57;
@@ -325,6 +327,26 @@ begin
           ChangeDirectoryIPC := App_MsgPayload(@Msg[0]) = 1;
           Exit;
         end;
+      end;
+      Continue;
+    end;
+    App_WaitIPC;
+  end;
+end;
+
+{ Hand thread `target` the working directory this process is in. }
+function CopyCwdTo(target: Cardinal): Boolean;
+begin
+  App_SendIPC(FAT16_PID, IPC_CWD_COPY_REQ, target);
+  while True do
+  begin
+    if App_ReceiveIPC(@Msg[0]) = 1 then
+    begin
+      if (App_MsgSender(@Msg[0]) = FAT16_PID) and
+         (App_MsgType(@Msg[0]) = IPC_CWD_COPY_REPLY) then
+      begin
+        CopyCwdTo := App_MsgPayload(@Msg[0]) = 1;
+        Exit;
       end;
       Continue;
     end;
@@ -620,6 +642,11 @@ begin
           App_Print(W('[!] Warning: Could not enter home directory, staying at /.'#10));
         end;
       end;
+
+      { Each client has its own working directory, so the shell does not
+        inherit this one by itself: hand it the home directory. }
+      pid := App_GetPIDByName(W('SHELL.EXE'));
+      if pid <> -1 then CopyCwdTo(Cardinal(pid));
 
       App_Exit;
       while True do App_WaitIPC;
