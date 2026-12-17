@@ -57,6 +57,7 @@ implementation
 { --- The only imports: COM1 port primitives from src/boot/boot_io.asm --- }
 procedure Out8(port: Word; value: Byte); cdecl; external name 'Out8';
 function  In8(port: Word): Byte; cdecl; external name 'In8';
+procedure CallKernel(entry, bootInfo: Pointer); cdecl; external name 'CallKernel';
 
 const
   COM1 = $3F8;
@@ -503,7 +504,6 @@ type
                                Buffer: Pointer): QWord; cdecl;
   TfnFileGetInfo    = function(This: Pointer; InformationType: PEfiGuid;
                                BufferSize: PQWord; Buffer: Pointer): QWord; cdecl;
-  TfnKernelMain     = procedure(BootInfo: Pointer); cdecl;
 
 { ==========================================================================
   GUID CONSTANTS
@@ -1403,92 +1403,6 @@ begin
 end;
 
 { ==========================================================================
-  PE EXPORT / RELOCATION
-  ========================================================================== }
-function RvaToOffset(rva: Cardinal; ntHeader: PByte): Cardinal;
-var
-  numSections, optHeaderSize: Word;
-  sectionTable, sec: PByte;
-  i: Integer;
-  vSize, vAddr, rawPtr: Cardinal;
-begin
-  numSections := PWord(ntHeader + 6)^;
-  optHeaderSize := PWord(ntHeader + 20)^;
-  sectionTable := ntHeader + 24 + optHeaderSize;
-  for i := 0 to numSections - 1 do
-  begin
-    sec := sectionTable + (i * 40);
-    vSize := PCardinal(sec + 8)^;
-    vAddr := PCardinal(sec + 12)^;
-    rawPtr := PCardinal(sec + 20)^;
-    if (rva >= vAddr) and (rva < vAddr + vSize) then
-    begin
-      RvaToOffset := rva - vAddr + rawPtr;
-      Exit;
-    end;
-  end;
-  RvaToOffset := rva;
-end;
-
-function IsKernelMain(name: PByte): Boolean;
-begin
-  { "KernelMain" + NUL. }
-  IsKernelMain := (name <> nil) and
-    (name[0] = Ord('K')) and (name[1] = Ord('e')) and (name[2] = Ord('r')) and
-    (name[3] = Ord('n')) and (name[4] = Ord('e')) and (name[5] = Ord('l')) and
-    (name[6] = Ord('M')) and (name[7] = Ord('a')) and (name[8] = Ord('i')) and
-    (name[9] = Ord('n')) and (name[10] = 0);
-end;
-
-{ Walk the PE export directory for the real address of KernelMain, which the
-  linker may have placed anywhere once relocations have been applied. }
-function GetKernelRealEntryPoint(imageBase: Pointer): Pointer;
-var
-  basePtr, nt, exportDir: PByte;
-  exportRVA, addressOfFunctionsRVA, addressOfNamesRVA: Cardinal;
-  addressOfNameOrdinalsRVA, numberOfNames: Cardinal;
-  addressOfFunctions: PCardinal;
-  addressOfNames: PCardinal;
-  addressOfNameOrdinals: PWord;
-  e_lfanew: LongInt;
-  i: Cardinal;
-  ordinal: Word;
-  funcRVA: Cardinal;
-begin
-  basePtr := PByte(imageBase);
-  e_lfanew := PLongInt(basePtr + $3C)^;
-  nt := basePtr + e_lfanew;
-  exportRVA := PCardinal(nt + 136)^;
-  if exportRVA = 0 then
-  begin
-    GetKernelRealEntryPoint := nil;
-    Exit;
-  end;
-
-  exportDir := basePtr + exportRVA;
-  numberOfNames := PCardinal(exportDir + 24)^;
-  addressOfFunctionsRVA := PCardinal(exportDir + 28)^;
-  addressOfNamesRVA := PCardinal(exportDir + 32)^;
-  addressOfNameOrdinalsRVA := PCardinal(exportDir + 36)^;
-
-  addressOfFunctions := PCardinal(basePtr + addressOfFunctionsRVA);
-  addressOfNames := PCardinal(basePtr + addressOfNamesRVA);
-  addressOfNameOrdinals := PWord(basePtr + addressOfNameOrdinalsRVA);
-
-  for i := 0 to numberOfNames - 1 do
-  begin
-    if IsKernelMain(PByte(basePtr + addressOfNames[i])) then
-    begin
-      ordinal := addressOfNameOrdinals[i];
-      funcRVA := addressOfFunctions[ordinal];
-      GetKernelRealEntryPoint := Pointer(basePtr + funcRVA);
-      Exit;
-    end;
-  end;
-  GetKernelRealEntryPoint := nil;
-end;
-
-{ ==========================================================================
   ENTRY POINT
   ========================================================================== }
 procedure NekkoBoot(imageHandle: Pointer; systemTable: Pointer); cdecl;
@@ -1552,13 +1466,17 @@ var
   entries: PWord;
   entryWord, relocType, relocOffset: Word;
   targetAddr: QWord;
+  ph: PByte;
+  elfEntry, imageEnd, segVaddr, segFilesz, segMemsz, segOff: QWord;
+  relaAddr, relaSize: QWord;
+  rela: PByte;
+  hasDynamic: Boolean;
 
   realEntry: Pointer;
   bootInfo: PNekkoBootInfo;
   finalMemoryMapSize, finalMapKey, finalDescriptorSize: QWord;
   finalDescriptorVersion: Cardinal;
   exitStatus: QWord;
-  kernelMain: TfnKernelMain;
 
   magicKey: Char;
   cmd: Char;
@@ -1855,11 +1773,39 @@ begin
   { ==========================================================
     KASLR + PE LOAD
     ========================================================== }
+  { The kernel is a static-PIE ELF64: PT_LOAD segments laid out from vaddr 0,
+    plus R_X86_64_RELATIVE entries (found through PT_DYNAMIC) that this loader
+    applies once it has picked the randomised base. The signature over the
+    whole file was verified above. }
   raw := PByte(tempBuffer);
-  e_lfanew := PLongInt(raw + $3C)^;
-  nt := raw + e_lfanew;
-  sizeOfImage := PCardinal(nt + 80)^;
-  sizeOfHeaders := PCardinal(nt + 84)^;
+  if (actualFileSize < 64) or (raw[0] <> $7F) or (raw[1] <> Ord('E')) or
+     (raw[2] <> Ord('L')) or (raw[3] <> Ord('F')) or (raw[4] <> 2) or
+     (PWord(raw + 18)^ <> 62) or (PWord(raw + 56)^ = 0) or (PWord(raw + 54)^ < 56) then
+  begin
+    Print(conOut, U16('ERROR: kernel is not an x86_64 ELF image!'#13#10));
+    while true do ;
+  end;
+  elfEntry := PQWord(raw + 24)^;
+  imageEnd := 0;
+  for i := 0 to QWord(PWord(raw + 56)^) - 1 do
+  begin
+    ph := raw + PQWord(raw + 32)^ + i * PWord(raw + 54)^;
+    if PCardinal(ph)^ = 1 then
+    begin
+      segMemsz := PQWord(ph + 40)^;
+      segVaddr := PQWord(ph + 16)^;
+      segFilesz := PQWord(ph + 32)^;
+      segOff := PQWord(ph + 8)^;
+      if (segFilesz > segMemsz) or (segOff + segFilesz > actualFileSize) or
+         (segVaddr + segMemsz > $10000000) then
+      begin
+        Print(conOut, U16('ERROR: bad kernel segment!'#13#10));
+        while true do ;
+      end;
+      if segVaddr + segMemsz > imageEnd then imageEnd := segVaddr + segMemsz;
+    end;
+  end;
+  sizeOfImage := Cardinal(imageEnd);
   pages := (QWord(sizeOfImage) + 4095) div 4096;
   kernelBase := 0;
 
@@ -1899,70 +1845,52 @@ begin
 
   kBase := PByte(kernelBase);
   for i := 0 to QWord(sizeOfImage) - 1 do kBase[i] := 0;
-  for j := 0 to sizeOfHeaders - 1 do kBase[j] := raw[j];
-
-  numSections := PCardinal(nt + 6)^ and $FFFF;
-  optHeaderSize := PCardinal(nt + 20)^ and $FFFF;
-  sec := nt + 24 + optHeaderSize;
-  for i := 0 to QWord(numSections) - 1 do
+  relaAddr := 0; relaSize := 0; hasDynamic := False;
+  for i := 0 to QWord(PWord(raw + 56)^) - 1 do
   begin
-    vAddr := PCardinal(sec + 12)^;
-    rawSize := PCardinal(sec + 16)^;
-    rawPtr := PCardinal(sec + 20)^;
-    if rawSize > 0 then
-      for j := 0 to rawSize - 1 do
-        kBase[vAddr + j] := raw[rawPtr + j];
-    Inc(sec, 40);
+    ph := raw + PQWord(raw + 32)^ + i * PWord(raw + 54)^;
+    if PCardinal(ph)^ = 1 then
+    begin
+      segOff := PQWord(ph + 8)^;
+      segVaddr := PQWord(ph + 16)^;
+      segFilesz := PQWord(ph + 32)^;
+      for j := 0 to segFilesz - 1 do kBase[segVaddr + j] := raw[segOff + j];
+    end
+    else if PCardinal(ph)^ = 2 then
+    begin
+      segVaddr := PQWord(ph + 16)^;
+      hasDynamic := True;
+      { Elf64_Dyn { tag, value }: DT_RELA = 7, DT_RELASZ = 8, DT_NULL = 0. }
+      j := 0;
+      while (PQWord(kBase + segVaddr + j)^ <> 0) and (j < 4096) do
+      begin
+        if PQWord(kBase + segVaddr + j)^ = 7 then relaAddr := PQWord(kBase + segVaddr + j + 8)^;
+        if PQWord(kBase + segVaddr + j)^ = 8 then relaSize := PQWord(kBase + segVaddr + j + 8)^;
+        Inc(j, 16);
+      end;
+    end;
   end;
 
-  originalImageBase := PQWord(nt + 24 + 24)^;
-  delta := Int64(kernelBase) - Int64(originalImageBase);
-
-  if delta <> 0 then
+  if hasDynamic and (relaSize <> 0) then
   begin
-    relocRVA := PCardinal(nt + 176)^;
-    relocSize := PCardinal(nt + 180)^;
-    if relocRVA <> 0 then
+    if relaAddr + relaSize > QWord(sizeOfImage) then
     begin
-      relocDir := kBase + relocRVA;
-      bytesParsed := 0;
-      while bytesParsed < relocSize do
+      Print(conOut, U16('ERROR: bad kernel relocation table!'#13#10));
+      while true do ;
+    end;
+    j := 0;
+    while j + 24 <= relaSize do
+    begin
+      rela := kBase + relaAddr + j;
+      { Only R_X86_64_RELATIVE (8) can occur in a static-PIE. }
+      if ((PQWord(rela + 8)^ and $FFFFFFFF) <> 8) or
+         (PQWord(rela)^ + 8 > QWord(sizeOfImage)) then
       begin
-        pageRva := PCardinal(relocDir + bytesParsed)^;
-        blockSize := PCardinal(relocDir + bytesParsed + 4)^;
-        if blockSize = 0 then Break;
-        relocEntriesCount := (blockSize - 8) div 2;
-        entries := PWord(relocDir + bytesParsed + 8);
-
-        if relocEntriesCount > 10000 then Break;
-
-        for i := 0 to QWord(relocEntriesCount) - 1 do
-        begin
-          entryWord := entries[i];
-          relocType := entryWord shr 12;
-          relocOffset := entryWord and $FFF;
-
-          { Type 10 = IMAGE_REL_AMD64_ADDR64 (64-bit absolute)
-            Type 3  = IMAGE_REL_AMD64_ADDR32 (32-bit absolute)
-            Type 4  = IMAGE_REL_AMD64_REL32  - RIP-relative, needs no
-                      adjustment because both ends move with the image. }
-          if relocType = 10 then
-          begin
-            targetAddr := QWord(kBase) + QWord(pageRva) + QWord(relocOffset);
-            if (targetAddr >= QWord(kBase)) and
-               (targetAddr < QWord(kBase) + QWord(sizeOfImage)) then
-              PQWord(targetAddr)^ := PQWord(targetAddr)^ + QWord(delta);
-          end
-          else if relocType = 3 then
-          begin
-            targetAddr := QWord(kBase) + QWord(pageRva) + QWord(relocOffset);
-            if (targetAddr >= QWord(kBase)) and
-               (targetAddr < QWord(kBase) + QWord(sizeOfImage)) then
-              PCardinal(targetAddr)^ := PCardinal(targetAddr)^ + Cardinal(delta);
-          end;
-        end;
-        bytesParsed := bytesParsed + blockSize;
+        Print(conOut, U16('ERROR: unsupported kernel relocation!'#13#10));
+        while true do ;
       end;
+      PQWord(kBase + PQWord(rela)^)^ := kernelBase + PQWord(rela + 16)^;
+      Inc(j, 24);
     end;
   end;
 
@@ -1972,7 +1900,7 @@ begin
   PrintHex(conOut, kernelBase);
   Print(conOut, U16(#13#10));
 
-  realEntry := GetKernelRealEntryPoint(Pointer(kernelBase));
+  realEntry := Pointer(kernelBase + elfEntry);
   Print(conOut, U16('[BOOT] realEntry = '));
   PrintHex(conOut, QWord(realEntry));
   Print(conOut, U16(#13#10));
@@ -2154,8 +2082,7 @@ begin
     if exitStatus <> 0 then while true do ;
   end;
 
-  kernelMain := TfnKernelMain(realEntry);
-  kernelMain(bootInfo);
+  CallKernel(realEntry, bootInfo);
 
   while true do ;
 end;

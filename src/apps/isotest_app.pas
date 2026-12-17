@@ -47,6 +47,8 @@ var
   run: TProc;
   info: PPointer;
   b: Byte;
+  pid: LongInt;
+  answer: QWord;
 begin
   AppApi_Init;
   App_Print(W('isotest ready'#10));
@@ -84,6 +86,40 @@ begin
         b := PByte(block + 4096)^;
         if b = 0 then App_Print(W('isotest: BAD guard page readable'#10))
         else App_Print(W('isotest: BAD guard page readable.'#10));
+      end;
+    'c':
+      begin
+        { Running as root is not enough: without the capability the call is
+          refused. The thread sheds its rights first, then asks for MMIO. }
+        App_DropCaps(0);
+        App_Print(W('isotest: capability dropped'#10));
+        if App_MapPhys($100000, 1) <> 0 then
+          App_Print(W('isotest: BAD mapped MMIO without the capability'#10));
+      end;
+    'r':
+      begin
+        { Synchronous IPC against rpctest.exe (started as a daemon). }
+        pid := App_GetPIDByName(W('rpctest.exe'));
+        if pid < 0 then
+          App_Print(W('isotest: BAD no rpctest server'#10))
+        else
+        begin
+          if (App_Call(QWord(pid), $7001, 20, @answer) = 1) and (answer = 41) then
+            App_Print(W('isotest: OK call answered'#10))
+          else
+            App_Print(W('isotest: BAD call not answered'#10));
+          { Only the thread that was called may answer: a reply to a thread
+            that is not waiting on us is refused. }
+          if App_Reply(QWord(pid), 1) = 0 then
+            App_Print(W('isotest: OK forged reply refused'#10))
+          else
+            App_Print(W('isotest: BAD forged reply accepted'#10));
+          { The server swallows payload 999: the call must time out. }
+          if App_Call(QWord(pid), $7001, 999, @answer) = 0 then
+            App_Print(W('isotest: OK call timed out'#10))
+          else
+            App_Print(W('isotest: BAD unanswered call returned'#10));
+        end;
       end;
     'p':
       begin

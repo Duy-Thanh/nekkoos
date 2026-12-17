@@ -7,6 +7,8 @@
 ; BẢN ĐÚC BÊ TÔNG MÁC 1000 - CHUẨN MILITARY GRADE
 ; =========================================================================
 bits 64
+; ABI: System V AMD64. Arguments arrive in RDI, RSI, RDX, RCX; ISR stubs hand the
+; saved-register frame to the Pascal handler in RDI.
 DEFAULT REL
 
 global Out8
@@ -142,7 +144,7 @@ GetRflags:
 
 Arch_GetIDTR:
 GetIdtr:
-    sidt [rcx]
+    sidt [rdi]
     ret
 
 ; ==========================================================
@@ -151,9 +153,9 @@ GetIdtr:
 ; ==========================================================
 Arch_WriteMmio32:
 WriteMmio32:
-    test rcx, rcx
+    test rdi, rdi
     jz .wmz_ret
-    mov dword [rcx], edx
+    mov dword [rdi], esi
     mfence              ; Force memory write to peripheral register immediately (bypass cache)
     ret
 .wmz_ret:
@@ -161,9 +163,9 @@ WriteMmio32:
 
 Arch_ReadMmio32:
 ReadMmio32:
-    test rcx, rcx
+    test rdi, rdi
     jz .rmz_zero
-    mov eax, dword [rcx]
+    mov eax, dword [rdi]
     lfence              ; Ép CPU đợi thiết bị trả lời xong, nạp hẳn vào EAX rồi mới được chạy lệnh tiếp theo!
     ret
 .rmz_zero:
@@ -178,7 +180,7 @@ AsmSpinlockAcquire:
     mov eax, 1
     xor r10d, r10d          ; [MITIGATION CVE-2026-007] Counter = 0
 .spin:
-    xchg eax, dword [rcx]   ; xchg trên x86 TỰ ĐỘNG khóa BUS (Atomic)
+    xchg eax, dword [rdi]   ; xchg trên x86 TỰ ĐỘNG khóa BUS (Atomic)
     test eax, eax
     jz .acquired
 
@@ -206,24 +208,24 @@ AsmSpinlockAcquire:
 Arch_SpinlockRelease:
 AsmSpinlockRelease:
     sfence                  ; [LÁ CHẮN STORE] Quan Trọng Nhất!!! Ép CPU xả toàn bộ dữ liệu rác trong Vùng Cấm xuống RAM trước khi vứt chìa khóa đi!
-    mov dword [rcx], 0      
+    mov dword [rdi], 0      
     ret
 
 global LockScheduler
 Arch_LockScheduler:
 LockScheduler:
-    lea rcx, [rel GlobalSchedLock]
+    lea rdi, [rel GlobalSchedLock]
     jmp AsmSpinlockAcquire
 
 global UnlockScheduler
 Arch_UnlockScheduler:
 UnlockScheduler:
-    lea rcx, [rel GlobalSchedLock]
+    lea rdi, [rel GlobalSchedLock]
     jmp Arch_SpinlockRelease
 
 Arch_ReadVolatile64:
 ReadVolatile64:
-    mov rax, [rcx]  
+    mov rax, [rdi]  
     lfence                  ; Đọc xong phải chốt luôn!
     ret
 
@@ -246,7 +248,7 @@ SaveFPU:
     jge .done_save
 
     mov r9, qword [rax + r8]
-    mov qword [rcx + r8], r9
+    mov qword [rdi + r8], r9
     add r8, 8
     cmp r8, 512
     jl .loop_save
@@ -271,7 +273,7 @@ RestoreFPU:
     cmp r8, 512
     jge .done_restore
 
-    mov r9, qword [rcx + r8]
+    mov r9, qword [rdi + r8]
     mov qword [rax + r8], r9
     add r8, 8
     cmp r8, 512
@@ -311,14 +313,14 @@ EnableNXHardware:
 Arch_FlushTLB:
 FlushTLB:
     mfence              ; Chờ Page Table cập nhật xong xuôi
-    invlpg [rcx]
+    invlpg [rdi]
     mfence              ; Chốt sổ việc xóa Cache TLB
     ret
 
 Arch_LoadPageTable:
 LoadPML4:
     mfence              ; Xả toàn bộ dữ liệu rác trước khi đổi vũ trụ RAM
-    mov cr3, rcx
+    mov cr3, rdi
     mfence              ; Ép CPU nhận không gian Paging mới ngay lập tức
     ret
 
@@ -347,7 +349,7 @@ ReadTSC:
 
 Arch_LoadGDT:
 LoadGDT:
-    lgdt [rcx]
+    lgdt [rdi]
     mov ax, 0x10
     mov ds, ax
     mov es, ax
@@ -363,7 +365,7 @@ LoadGDT:
 
 Arch_LoadTSS:
 LoadTSS:
-    ltr cx
+    ltr di
     ret
 
 Arch_ForceYield:
@@ -373,27 +375,27 @@ ForceYield:
 
 Arch_WritePort16:
 Out16:
-    mov ax, dx
-    mov dx, cx
+    mov ax, si
+    mov dx, di
     out dx, ax
     ret
 
 Arch_ReadPort16:
 In16:
-    mov dx, cx
+    mov dx, di
     in ax, dx
     ret
 
 Arch_WritePort32:
 Out32:
-    mov eax, edx
-    mov dx, cx
+    mov eax, esi
+    mov dx, di
     out dx, eax
     ret
 
 Arch_ReadPort32:
 In32:
-    mov dx, cx
+    mov dx, di
     in eax, dx
     ret
 
@@ -414,20 +416,20 @@ HltCPU:
 
 Arch_WritePort8:
 Out8:
-    mov al, dl
-    mov dx, cx
+    mov eax, esi
+    mov dx, di
     out dx, al
     ret
 
 Arch_ReadPort8:
 In8:
-    mov dx, cx
+    mov dx, di
     in al, dx
     ret
 
 Arch_LoadIDT:
 LoadIdt:
-    lidt [rcx]
+    lidt [rdi]
     ret
 
 Arch_GetIsrDiv0:
@@ -479,7 +481,7 @@ IsrYield:
     push r14
     push r15
 
-    mov rcx, rsp           
+    mov rdi, rsp
     
     push rbp
     mov rbp, rsp
@@ -528,7 +530,7 @@ IsrTimer:
     push r14
     push r15
 
-    mov rcx, rsp           
+    mov rdi, rsp
     
     push rbp
     mov rbp, rsp
@@ -580,7 +582,7 @@ IsrPageFault:
     push r14
     push r15
 
-    mov rcx, rsp           ; Truyền đỉnh Stack hiện tại vào làm tham số currentRsp cho C#
+    mov rdi, rsp; Truyền đỉnh Stack hiện tại vào làm tham số currentRsp cho C#
     
     push rbp
     mov rbp, rsp
@@ -632,7 +634,7 @@ IsrGPF:
     push r14
     push r15
 
-    mov rcx, rsp   
+    mov rdi, rsp
     
     push rbp
     mov rbp, rsp
@@ -729,7 +731,7 @@ IsrMouse:
     ; ==========================================================
     ; [SCHEDULER] Pass stack pointer to C# handler via RCX
     ; ==========================================================
-    mov rcx, rsp
+    mov rdi, rsp
 
     push rbp
     mov rbp, rsp
@@ -784,7 +786,7 @@ IsrDiv0:
     push r14
     push r15
 
-    mov rcx, rsp
+    mov rdi, rsp
 
     push rbp
     mov rbp, rsp
@@ -835,7 +837,7 @@ IsrSyscall:
     push r14
     push r15
 
-    mov rcx, rsp
+    mov rdi, rsp
     
     push rbp
     mov rbp, rsp
@@ -907,12 +909,12 @@ FullFence:
 ; ==========================================================
 Arch_CmpXchg:
 InterlockedCompareExchange:
-    ; RCX = Địa chỉ của biến (ref location)
+    ; RDI = Địa chỉ của biến (ref location)
     ; EDX = Giá trị mới muốn ghi vào (value)
     ; R8D = Giá trị cũ dùng để so sánh (comparand)
 
-    mov eax, r8d                    ; EAX = comparand
-    lock cmpxchg dword [rcx], edx   ; So sánh EAX với [RCX]. Nếu bằng, ghi EDX vào [RCX].
+    mov eax, edx                    ; EAX = comparand
+    lock cmpxchg dword [rdi], esi   ; So sánh EAX với [RCX]. Nếu bằng, ghi EDX vào [RCX].
                                     ; Bất kể thành công hay không, giá trị gốc tại [RCX] sẽ được trả về trong EAX.
     ret
 
@@ -923,10 +925,10 @@ InterlockedCompareExchange:
 ; ==========================================================
 Arch_AtomicExchange:
 AtomicExchange:
-    ; RCX = Địa chỉ của biến (ref location)
+    ; RDI = Địa chỉ của biến (ref location)
     ; EDX = Giá trị mới muốn nhét vào (newValue)
-    mov eax, edx                ; Bỏ giá trị mới vào EAX
-    xchg dword [rcx], eax       ; Vả thẳng vào RAM! Lấy giá trị cũ trả về EAX!
+    mov eax, esi                ; Bỏ giá trị mới vào EAX
+    xchg dword [rdi], eax       ; Vả thẳng vào RAM! Lấy giá trị cũ trả về EAX!
                                 ; (Lệnh XCHG với bộ nhớ tự động bao gồm tiền tố LOCK trên x86)
     ret
 
@@ -939,7 +941,9 @@ AtomicExchange:
 ; ==========================================================
 Arch_AtomicAdd64:
 AtomicAdd64:
-    mov rax, rdx
-    lock xadd qword [rcx], rax
+    mov rax, rsi
+    lock xadd qword [rdi], rax
     ; RAX now contains previous value
     ret
+
+section .note.GNU-stack noalloc noexec nowrite progbits

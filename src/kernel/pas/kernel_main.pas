@@ -36,7 +36,7 @@ implementation
 
 uses arch_interface, arch_hal, io, kstring, libc, pmm, memmap_scan, heap,
   ipc_kernel, prng, strandscheduler, scheduler, ata_kernel, fat16_kernel,
-  input_drv, program_loader, console, terminal, kstate, kernel_core;
+  input_drv, program_loader, console, terminal, kstate, kernel_core, caps;
 
 const
   { How long a daemon may take to report ready before it is treated as stuck. }
@@ -130,7 +130,7 @@ end;
 { Load a daemon image from the volume and start it as a root background
   process. Returns its thread id, or -1; halts the machine if the file is
   missing and `required`. }
-function SpawnDaemon(name: PWord; required: Boolean; priority: Byte): Integer;
+function SpawnDaemon(name: PWord; required: Boolean; priority: Byte; grant: QWord): Integer;
 var
   size: Cardinal;
   raw: PByte;
@@ -151,7 +151,7 @@ begin
     end;
     Exit;
   end;
-  tid := Program_LoadAndRun(raw, size, True, False, True, name, priority);
+  tid := Program_LoadAndRun(raw, size, True, False, True, grant, name, priority);
   SpawnDaemon := tid;
 end;
 
@@ -242,7 +242,7 @@ begin
   Hal_PlatformGate;
 
   { ── Phase 6: daemons ── }
-  SpawnDaemon(W('ACPI.EXE'), True, 3);
+  SpawnDaemon(W('ACPI.EXE'), True, 3, CAP_IOPORT or CAP_MMIO or CAP_HWINFO);
 
   Say($00FFFF00, '[*] Kernel: Waiting for ACPI Daemon to discover IOAPIC...'#13#10);
 
@@ -278,9 +278,9 @@ begin
     request was refused, FAT16 waited forever for the reply and its handshake
     timed out. No untrusted program exists yet at this point of the boot, so
     the short window before enforcement starts gives nothing away. }
-  SpawnedAtaId := SpawnDaemon(W('ATA.EXE'), True, 3);
+  SpawnedAtaId := SpawnDaemon(W('ATA.EXE'), True, 3, CAP_IOPORT or CAP_DMA);
 
-  fatDaemonId := SpawnDaemon(W('FAT16.EXE'), True, 3);
+  fatDaemonId := SpawnDaemon(W('FAT16.EXE'), True, 3, CAP_ATA_RAW);
   Fat16K_SetTrustedThreadId(fatDaemonId);
   SpawnedFatId := fatDaemonId;
 
@@ -288,7 +288,7 @@ begin
 
   { The id is needed later: a lost mouse handshake is repaired by killing this
     thread and starting a fresh one. }
-  mouseDaemonId := SpawnDaemon(W('MOUSE.EXE'), True, 3);
+  mouseDaemonId := SpawnDaemon(W('MOUSE.EXE'), True, 3, CAP_IOPORT);
   SpawnedMouseId := mouseDaemonId;
 
   { Wait for the three handshakes. Halt rather than Yield: under KVM a bare
@@ -334,7 +334,7 @@ begin
 
           { Spawn the replacement BEFORE killing the old one so a failed spawn
             cannot leave the system without any mouse daemon. }
-          newMouseId := SpawnDaemon(W('MOUSE.EXE'), False, 3);
+          newMouseId := SpawnDaemon(W('MOUSE.EXE'), False, 3, CAP_IOPORT);
 
           if newMouseId >= 0 then
           begin
@@ -382,7 +382,7 @@ begin
   size := 0;
   raw := Fat16K_ReadFile(W('SYSLOGON.EXE'), @size, -1);
   if raw <> nil then
-    Program_LoadAndRun(raw, size, False, False, True, W('SYSLOGON.EXE'), 2)
+    Program_LoadAndRun(raw, size, False, False, True, CAPS_ALL, W('SYSLOGON.EXE'), 2)
   else
     HaltForever;
 

@@ -22,11 +22,12 @@ unit elf_loader;
 interface
 
 { Parse and load `image` (size bytes) and start it as a user thread named
-  `name` (UTF-16). forceRoot gives the thread UID 0. Returns the thread id, or
+  `name` (UTF-16). forceRoot gives the thread UID 0; `grant` is its capability mask (caps.pas;
+  CAPS_INHERIT copies the creator's). Returns the thread id, or
   -1 when the image is rejected or memory runs out; nothing is left allocated
   on failure. }
 function ElfLoader_Spawn(image: PByte; size: QWord; runInBackground, isJailed,
-  forceRoot: Boolean; name: PWord; priority: Byte): Integer;
+  forceRoot: Boolean; grant: QWord; name: PWord; priority: Byte): Integer;
 
 implementation
 
@@ -59,7 +60,7 @@ begin
 end;
 
 function ElfLoader_Spawn(image: PByte; size: QWord; runInBackground, isJailed,
-  forceRoot: Boolean; name: PWord; priority: Byte): Integer;
+  forceRoot: Boolean; grant: QWord; name: PWord; priority: Byte): Integer;
 var
   phoff, phentsize, phnum, entry: QWord;
   i, mapped: Integer;
@@ -158,7 +159,7 @@ begin
   if (hi = 0) or (entry < lo) or (entry >= hi) then begin Abort; Exit; end;
 
   mapped := Sched_CreateUserTask(entry, space, not runInBackground, isJailed, forceRoot,
-    name, pagesUsed, priority);
+    grant, name, pagesUsed, priority);
   if mapped < 0 then begin Abort; Exit; end;
   ElfLoader_Spawn := mapped;
 end;

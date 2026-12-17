@@ -28,7 +28,7 @@ make test        # smoke + extra + hwcheck
 | Image | Nguồn | Link |
 |---|---|---|
 | `efi/boot/bootx64.efi` | `src/boot/boot.pas` + `boot_io.asm` | `lld-link -subsystem:efi_application -entry:NekkoBoot` |
-| `Kernel.exe` (PE DLL, export `KernelMain`) | toàn bộ unit kernel + arch + drivers + `Hardware.asm` | `lld-link /dll /noentry /export:KernelMain /dynamicbase ...` |
+| `Kernel.exe` (**ELF64 static-PIE**, entry `KernelMain`) | toàn bộ unit kernel + arch + drivers + `Hardware.asm` (NASM `elf64`, ABI SysV) | `ld.lld -static -pie -e KernelMain`; bootloader áp reloc `RELATIVE` |
 | `*.exe` Ring-3 (**ELF64** dù đuôi `.exe`) | `src/apps/*_app.pas` + `app_api.pas` + `src/user/x86_64/crt0.asm` | `compile_user.sh` (`-Tlinux`, ABI SysV), `ld.lld -e _start` |
 
 ### Cấu trúc thư mục
@@ -92,6 +92,11 @@ Trong `src/kernel/pas/syscall_dispatch.pas`:
 - Dữ liệu user là NX (`HAL_MAP_USER_RW`), code là `HAL_MAP_USER_RX`. NX chỉ đặt ở entry lá, không ở bảng trung gian.
 - Cổng I/O cấp theo thread; không tiến trình nào có IOPL=3. App phải `App_GrantPort` **trước** lệnh IN/OUT đầu tiên.
 - Guard page = không map. Test: `test/automation/isolation_test.py`.
+- **Quyền (capability), không phải UID 0:** mỗi thread có mặt nạ `Caps` (`caps.pas`). Syscall đặc quyền kiểm đúng
+  một quyền (`CAP_IOPORT`, `CAP_MMIO`, `CAP_DMA`, ...), không bao giờ kiểm `UID = 0`; UID chỉ quyết định quyền trên file.
+  Daemon do kernel sinh chỉ nhận quyền nó cần (`SpawnDaemon` trong `kernel_main.pas`); tiến trình con kế thừa quyền của
+  cha (`CAPS_INHERIT`), không bao giờ nhiều hơn; `SetUID` sang UID khác 0 xoá hết quyền; syscall 104 để tự bỏ quyền.
+  Quyền mới: thêm hằng số vào `caps.pas`, kiểm trong syscall tương ứng, cấp cho đúng daemon.
 
 ### 2.4 FPC / Pascal constraints
 
@@ -248,6 +253,10 @@ Không có vDSO, không có địa chỉ kernel trong app. Cổng I/O là `in`/`
 | 101 | CreateSharedBuffer | kết quả 2 = địa chỉ bên đích |
 | 102 | AllocDma | root; kết quả 2 = địa chỉ vật lý |
 | 103 | FreeMem |  |
+| 104 | DropCaps | giữ lại đúng các quyền trong mặt nạ; trả về quyền còn lại |
+| 105 | IpcCall | gửi (đích, loại, payload) rồi **chặn** đến khi đích trả lời hoặc 5 s; trả 1 nếu đã gửi, 0 nếu bị từ chối |
+| 106 | IpcReply | (client, giá trị): chỉ thread mà client đã gọi mới trả lời được; trả 1/0 |
+| 107 | IpcCallResult | sau 105: 1 và câu trả lời ở kết quả 2, hoặc 0 nếu hết giờ |
 | 399 | ResetCursor |  |
 
 ### 4.3 Syscall dispatch flow

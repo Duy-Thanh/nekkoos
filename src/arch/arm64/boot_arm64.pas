@@ -23,7 +23,7 @@ procedure Arm64Main; cdecl;
 
 implementation
 
-uses arch_interface, arch_hal, pmm, fdt, scheduler, heap, kernel_core, ipc_kernel, elf_loader, program_loader, ata_kernel, fat16_kernel, kstring;
+uses arch_interface, arch_hal, pmm, fdt, scheduler, heap, kernel_core, ipc_kernel, elf_loader, program_loader, ata_kernel, fat16_kernel, kstring, caps;
 
 var
   UserHelloStart: Byte; external name 'user_hello_start';
@@ -232,7 +232,7 @@ begin
   data := Fat16K_ReadFile(W('DISKAPP.ELF'), @size, -1);
   if (data <> nil) and (size > 0) then
   begin
-    if ElfLoader_Spawn(data, size, True, False, True,
+    if ElfLoader_Spawn(data, size, True, False, True, CAPS_ALL,
        W('DISKAPP'), 5) < 0 then
       Puts('arm64: DISKAPP.ELF rejected by the loader'#10);
     Heap_Free(data);
@@ -250,7 +250,7 @@ begin
     for ok := False to True do
     begin
       before := Pmm_GetFreePages;
-      if ElfLoader_Spawn(data, size, True, False, True, W('MEMTEST'), 5) < 0 then
+      if ElfLoader_Spawn(data, size, True, False, True, CAPS_ALL, W('MEMTEST'), 5) < 0 then
         Puts('arm64: MEMTEST.ELF rejected by the loader'#10);
       start := Hal_Ticks;
       while Hal_Ticks - start < Hal_MsToTicks(1500) do IpcK_WaitForMessage(Cardinal(Sched_GetCurrentThreadId));
@@ -291,7 +291,7 @@ begin
   { As on x86: the login program, from disk, in the foreground. }
   size := 0;
   data := Fat16K_ReadFile(W('SYSLOGON.EXE'), @size, -1);
-  if (data <> nil) and (Program_LoadAndRun(data, size, False, False, True,
+  if (data <> nil) and (Program_LoadAndRun(data, size, False, False, True, CAPS_ALL,
        W('SYSLOGON.EXE'), 2) >= 0) then
     Puts('arm64: SYSLOGON.EXE started'#10)
   else
@@ -374,18 +374,18 @@ begin
   CheckServices;
   CheckPageRefs;
   Puts('arm64: scheduler started'#10);
-  if ElfLoader_Spawn(@UserHelloStart, QWord(@UserHelloEnd) - QWord(@UserHelloStart), True, False, True,
+  if ElfLoader_Spawn(@UserHelloStart, QWord(@UserHelloEnd) - QWord(@UserHelloStart), True, False, True, CAPS_ALL,
        PWord(@HelloName[0]), 5) < 0 then Puts('arm64: could not start hello'#10);
-  if ElfLoader_Spawn(@UserCrashStart, QWord(@UserCrashEnd) - QWord(@UserCrashStart), True, False, True,
+  if ElfLoader_Spawn(@UserCrashStart, QWord(@UserCrashEnd) - QWord(@UserCrashStart), True, False, True, CAPS_ALL,
        PWord(@CrashName[0]), 5) < 0 then Puts('arm64: could not start crash'#10);
-  if ElfLoader_Spawn(@UserMmioStart, QWord(@UserMmioEnd) - QWord(@UserMmioStart), True, False, True,
+  if ElfLoader_Spawn(@UserMmioStart, QWord(@UserMmioEnd) - QWord(@UserMmioStart), True, False, True, CAPS_ALL,
        PWord(@MmioName[0]), 5) < 0 then Puts('arm64: could not start mmio'#10);
   { The disk daemon, then a client standing in for the FAT16 daemon. }
   { Both daemon ids come from the spawn, never from a handshake. }
-  SpawnedAta := ElfLoader_Spawn(@UserVblkStart, QWord(@UserVblkEnd) - QWord(@UserVblkStart), True, False, True,
+  SpawnedAta := ElfLoader_Spawn(@UserVblkStart, QWord(@UserVblkEnd) - QWord(@UserVblkStart), True, False, True, CAPS_ALL,
        PWord(@AtaRoleName[0]), 3);
   if SpawnedAta < 0 then Puts('arm64: could not start the disk daemon'#10);
-  SpawnedFat := ElfLoader_Spawn(@UserFat16Start, QWord(@UserFat16End) - QWord(@UserFat16Start), True, False, True,
+  SpawnedFat := ElfLoader_Spawn(@UserFat16Start, QWord(@UserFat16End) - QWord(@UserFat16Start), True, False, True, CAPS_ALL,
        PWord(@FatRoleName[0]), 3);
   if SpawnedFat < 0 then Puts('arm64: could not start the filesystem daemon'#10)
   else Fat16K_SetTrustedThreadId(SpawnedFat);
@@ -394,7 +394,7 @@ begin
     ordering as x86 kernel_main). }
   if SpawnedAta > 0 then Ata_SetDaemonId(Cardinal(SpawnedAta));
   Sched_CreateTask(QWord(@LoaderThread));
-  if ElfLoader_Spawn(@UserSnoopStart, QWord(@UserSnoopEnd) - QWord(@UserSnoopStart), True, False, True,
+  if ElfLoader_Spawn(@UserSnoopStart, QWord(@UserSnoopEnd) - QWord(@UserSnoopStart), True, False, True, CAPS_ALL,
        PWord(@SnoopName[0]), 5) < 0 then Puts('arm64: could not start snoop'#10);
   Arch_EnableInterrupts;
   Kernel_IdleLoop;

@@ -25,99 +25,32 @@ mod_src() {
     esac
 }
 
+# caps.pas holds constants only: FPC emits no object for it, so it is not listed here
+# (or linked); units that `uses caps` compile it on demand.
 PASCAL_MODULES=(libc kstring kstate prng kerncrypto pmm heap fat16_kernel strandscheduler ipc terminal arch_interface fat16 fpc_runtime elf_loader program_loader syscall_security memmap_scan scheduler_dispatch acpi_parse passwd_parser internal_shell spinlock sudo_dispatch syscall_core syscall_dispatch kernel_main kernel_core scheduler ipc_kernel ata_kernel power console input_drv pci io serial)
 ARCH_X86_64_MODULES=(interrupt_impl rtc timer_impl platform_impl gdt idt vmm pic pit apic ioapic platform_bootstrap interrupt_handlers smp syscall_impl hardware_checks arch_hal)
 
-for mod in "${PASCAL_MODULES[@]}"; do
-    echo "[Pascal] Compiling ${mod}.pas for Win64 target using native fpc with custom config..."
-    fpc -Twin64 -O1 -CX -Ur -g- -Si -CD @.fpc/fpc.cfg -FUbuild/ "$(mod_src "${mod}")"
-done
+# The kernel is a static-PIE ELF64 (System V ABI): -Tlinux only picks the object
+# format and calling convention, nothing of the Linux RTL is linked. -Cg makes the
+# code position independent so the boot loader can slide it (KASLR).
+KFLAGS=(-Tlinux -Px86_64 -O1 -CX -Cg -Ur -g- -Si -Sc
+        -Fusrc/kernel/pas -Fusrc/arch -Fusrc/arch/x86_64 -Fusrc/arch/hal -Fusrc/drivers
+        -FUbuild/kernel)
+mkdir -p build/kernel
+rm -f build/kernel/*.ppu build/kernel/*.o
 
-# Compile x86_64 architecture-specific modules
+for mod in "${PASCAL_MODULES[@]}"; do
+    echo "[Pascal] Compiling ${mod}.pas for x86_64 ELF..."
+    fpc "${KFLAGS[@]}" "$(mod_src "${mod}")"
+done
 for mod in "${ARCH_X86_64_MODULES[@]}"; do
-    echo "[Pascal] Compiling arch/x86_64/${mod}.pas for Win64 target..."
-    fpc -Twin64 -O1 -CX -Ur -g- -Si -CD @.fpc/fpc.cfg -FUbuild/ "src/arch/x86_64/${mod}.pas"
+    echo "[Pascal] Compiling arch/x86_64/${mod}.pas for x86_64 ELF..."
+    fpc "${KFLAGS[@]}" "src/arch/x86_64/${mod}.pas"
 done
 
-echo "[Pascal] Stripping bogus type-0 (ABSOLUTE/placeholder) relocations from COFF object files..."
-# NOTE: These are placeholder relocations FPC emits (e.g. tied to \$unwind\$ symbols at
-# offset 0 of each .text section, or inside .pdata/.debug_frame) that carry no real value
-# to patch. LLD refuses to link IMAGE_REL_AMD64_ABSOLUTE (type 0), so previously we tried
-# converting them to ADDR64 - that was WRONG: it made the linker actually WRITE 8 bytes of
-# an absolute address at that offset, smashing the first bytes of function prologues and
-# causing #GP crashes at runtime. The correct fix is to just DELETE the relocation entries
-# (not touch any code/data bytes) so the linker never even sees them.
-python3 - "${PASCAL_MODULES[@]}" "${ARCH_X86_64_MODULES[@]}" <<'EOF'
-import struct
-import sys
-
-def patch_coff(filename):
-    with open(filename, 'rb+') as f:
-        data = bytearray(f.read())
-
-        # Parse COFF Header
-        num_sections = struct.unpack_from('<H', data, 2)[0]
-
-        # Parse Section Headers
-        header_size = 20
-        removed_total = 0
-        for i in range(num_sections):
-            sec_offset = header_size + i * 40
-            reloc_offset = struct.unpack_from('<I', data, sec_offset + 24)[0]
-            num_relocs = struct.unpack_from('<H', data, sec_offset + 32)[0]
-            if reloc_offset > 0 and num_relocs > 0:
-                kept = []
-                for r in range(num_relocs):
-                    ro = reloc_offset + r * 10
-                    entry = bytes(data[ro:ro + 10])
-                    rtype = struct.unpack_from('<H', entry, 8)[0]
-                    if rtype != 0:
-                        kept.append(entry)
-                removed = num_relocs - len(kept)
-                if removed:
-                    removed_total += removed
-                    # Compact remaining entries in-place; leftover trailing bytes are
-                    # simply unused padding now (never referenced since NumberOfRelocations
-                    # is reduced), so no other structure is affected.
-                    for idx, entry in enumerate(kept):
-                        data[reloc_offset + idx * 10: reloc_offset + idx * 10 + 10] = entry
-                    struct.pack_into('<H', data, sec_offset + 32, len(kept))
-
-        f.seek(0)
-        f.write(data)
-        f.truncate()
-        print(f"[Pascal]   {filename}: removed {removed_total} placeholder relocation(s)")
-
-for mod in sys.argv[1:]:
-    patch_coff(f'build/{mod}.o')
-EOF
-
-all_ok=1
-for mod in "${PASCAL_MODULES[@]}"; do
-    if [ ! -f "build/${mod}.o" ]; then
-        all_ok=0
-    fi
+for mod in "${PASCAL_MODULES[@]}" "${ARCH_X86_64_MODULES[@]}"; do
+    [ -f "build/kernel/${mod}.o" ] || { echo "[Pascal] x Compilation failed: ${mod}"; exit 1; }
 done
-
-if [ "$all_ok" -eq 1 ]; then
-    # --------------------------------------------------------------------------
-    # [ĐỐI CHIẾU MÃ NGUỒN] Sinh file Assembly (.s) nháp để lập trình viên soi code
-    # --------------------------------------------------------------------------
-    echo "[Pascal] Generating assembly listing (.s) files in build/asm/ for inspection..."
-    mkdir -p build/asm
-    for mod in "${PASCAL_MODULES[@]}"; do
-        fpc -Twin64 -O1 -CX -Ur -g- -Si -al -s -FEbuild/asm/ @.fpc/fpc.cfg -FUbuild/ "$(mod_src "${mod}")" >/dev/null 2>&1 || true
-    done
-    for mod in "${ARCH_X86_64_MODULES[@]}"; do
-        fpc -Twin64 -O1 -CX -Ur -g- -Si -al -s -FEbuild/asm/ @.fpc/fpc.cfg -FUbuild/ "src/arch/x86_64/${mod}.pas" >/dev/null 2>&1 || true
-    done
-    mv build/*.s build/asm/ 2>/dev/null || true
-
-    echo "[Pascal] ✓ All Pascal modules compiled and patched successfully!"
-    ls -lh build/*.o
-else
-    echo "[Pascal] ✗ Compilation failed!"
-    exit 1
-fi
+echo "[Pascal] All kernel modules compiled."
 
 ./compile_user.sh

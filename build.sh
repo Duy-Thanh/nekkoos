@@ -59,28 +59,27 @@ fi
 LLD="${LLD:-lld-link}"
 command -v "$LLD" >/dev/null || { echo "[!] $LLD not found (install the lld package)"; exit 1; }
 
+LD_ELF="${LD_ELF:-ld.lld}"
+command -v "$LD_ELF" >/dev/null || { echo "[!] $LD_ELF not found (install the lld package)"; exit 1; }
+
 echo "[1.2/4] Dang build Pascal modules..."
 ./compile_pascal.sh
 
 echo "[1.5/4] Dang build Kernel (Vi vua) & Apps Ring 3 truoc..."
 
-nasm -f win64 src/arch/x86_64/Hardware.asm -o Hardware.obj
+nasm -f elf64 src/arch/x86_64/Hardware.asm -o build/kernel/Hardware.o
 nasm -f win64 src/boot/boot_io.asm -o boot_io.obj
 # nasm -f bin src/app.asm -o app.bin
 nasm -f bin src/arch/x86_64/smp_x86.asm -o smp.bin
 # nasm -f win64 src/app_syscall.asm -o app_syscall.obj
 
-# Build Kernel + apps (no-pie, deterministic, map files)
-# Kernel.exe is pure Pascal + NASM, linked by lld alone. The bootloader loads it as
-# a PE (a DLL exporting KernelMain), applies its base relocations when it
-# moves the image for KASLR, and calls the export.
-#   /dll /noentry     no DllMain: KernelMain is the only way in
-#   /dynamicbase ...  ASLR-capable, NX (what the bootloader expects of a relocatable image)
-#   /export:KernelMain   the symbol boot.pas searches the export table for
-KERNEL_OBJS="build/libc.o build/prng.o build/kerncrypto.o build/pmm.o build/heap.o build/fat16_kernel.o build/strandscheduler.o build/ipc.o build/terminal.o build/arch_interface.o build/interrupt_impl.o build/timer_impl.o build/platform_impl.o build/rtc.o build/fat16.o build/fpc_runtime.o build/elf_loader.o build/program_loader.o build/syscall_security.o build/memmap_scan.o build/scheduler_dispatch.o build/passwd_parser.o build/internal_shell.o build/spinlock.o build/sudo_dispatch.o build/syscall_core.o build/syscall_dispatch.o build/kernel_main.o build/kernel_core.o build/scheduler.o build/ipc_kernel.o build/ata_kernel.o build/power.o build/console.o build/input_drv.o build/pci.o build/kstring.o build/kstate.o build/io.o build/serial.o build/gdt.o build/idt.o build/vmm.o build/pic.o build/pit.o build/apic.o build/ioapic.o build/platform_bootstrap.o build/interrupt_handlers.o build/smp.o build/arch_hal.o build/syscall_impl.o build/hardware_checks.o"
-"$LLD" /dll /noentry /subsystem:console /out:Kernel.exe /Brepro \
-    /incremental:no /opt:ref /dynamicbase /highentropyva /nxcompat /largeaddressaware \
-    /export:KernelMain Hardware.obj $KERNEL_OBJS
+# Kernel.exe is a static-PIE ELF64, pure Pascal + NASM, linked by ld.lld alone. The
+# boot loader copies its PT_LOAD segments to a random base and applies the
+# R_X86_64_RELATIVE entries (KASLR), then calls the ELF entry point (KernelMain).
+KERNEL_OBJS="build/kernel/libc.o build/kernel/prng.o build/kernel/kerncrypto.o build/kernel/pmm.o build/kernel/heap.o build/kernel/fat16_kernel.o build/kernel/strandscheduler.o build/kernel/ipc.o build/kernel/terminal.o build/kernel/arch_interface.o build/kernel/interrupt_impl.o build/kernel/timer_impl.o build/kernel/platform_impl.o build/kernel/rtc.o build/kernel/fat16.o build/kernel/fpc_runtime.o build/kernel/elf_loader.o build/kernel/program_loader.o build/kernel/syscall_security.o build/kernel/memmap_scan.o build/kernel/scheduler_dispatch.o build/kernel/passwd_parser.o build/kernel/internal_shell.o build/kernel/spinlock.o build/kernel/sudo_dispatch.o build/kernel/syscall_core.o build/kernel/syscall_dispatch.o build/kernel/kernel_main.o build/kernel/kernel_core.o build/kernel/scheduler.o build/kernel/ipc_kernel.o build/kernel/ata_kernel.o build/kernel/power.o build/kernel/console.o build/kernel/input_drv.o build/kernel/pci.o build/kernel/kstring.o build/kernel/kstate.o build/kernel/io.o build/kernel/serial.o build/kernel/gdt.o build/kernel/idt.o build/kernel/vmm.o build/kernel/pic.o build/kernel/pit.o build/kernel/apic.o build/kernel/ioapic.o build/kernel/platform_bootstrap.o build/kernel/interrupt_handlers.o build/kernel/smp.o build/kernel/arch_hal.o build/kernel/syscall_impl.o build/kernel/hardware_checks.o"
+"$LD_ELF" -static -pie --no-dynamic-linker -nostdlib --build-id=none -e KernelMain \
+    -z max-page-size=4096 -z separate-loadable-segments -z norelro -z noexecstack \
+    --image-base=0 -o Kernel.exe build/kernel/Hardware.o $KERNEL_OBJS
 
 # ATA_Driver is Pascal - see LINK_APP below.
 # FAT16_Driver is Pascal - see LINK_APP below.
@@ -103,8 +102,6 @@ KERNEL_OBJS="build/libc.o build/prng.o build/kerncrypto.o build/pmm.o build/heap
 # .exe names are what the kernel and shell look up on disk.
 # =========================================================================
 echo "[*] Linking user programs with ld.lld..."
-LD_ELF="${LD_ELF:-ld.lld}"
-command -v "$LD_ELF" >/dev/null || { echo "[!] $LD_ELF not found (install the lld package)"; exit 1; }
 nasm -f elf64 src/user/x86_64/crt0.asm -o build/user/crt0.o
 link_app() {
     local out="$1"; shift
@@ -129,6 +126,7 @@ link_app dsrv.exe      build/user/dsrv_app.o      build/user/app_api.o build/use
 link_app explorer.exe  build/user/explorer_app.o  build/user/app_api.o build/user/libc.o
 link_app memtest.exe   build/user/memtest_app.o   build/user/app_api.o build/user/kstring.o
 link_app isotest.exe   build/user/isotest_app.o   build/user/app_api.o build/user/kstring.o
+link_app rpctest.exe   build/user/rpctest_app.o   build/user/app_api.o build/user/kstring.o
 link_app stresstest.exe build/user/stress_app.o  build/user/app_api.o build/user/libc.o
 link_app acpi.exe       build/user/acpi_app.o      build/user/app_api.o build/user/kstring.o build/user/acpi_parse.o build/user/fpc_runtime.o
 
@@ -222,6 +220,7 @@ mcopy -i hdd.img stresstest.exe ::/
 mcopy -i hdd.img Mouse.exe ::/
 mcopy -i hdd.img memtest.exe ::/
 mcopy -i hdd.img isotest.exe ::/
+mcopy -i hdd.img rpctest.exe ::/
 mcopy -i hdd.img explorer.exe ::/
 mcopy -i hdd.img smp.bin ::/
 

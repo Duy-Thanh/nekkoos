@@ -355,6 +355,8 @@ begin
   if (cur = 0) or (targetUID = cur) then
   begin
     Sched_SetThreadUID(threadId, targetUID);
+    { Becoming an ordinary user gives up every right. }
+    if targetUID <> 0 then Sched_SetThreadCaps(threadId, 0);
     Disp_SetUID := 1;
     Exit;
   end;

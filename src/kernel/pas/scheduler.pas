@@ -115,9 +115,15 @@ procedure Sched_CreateTask(entryPoint: QWord);
 { Returns the new thread id, or -1 when nothing was created. Callers that
   only need the side effect may ignore it (Thread.cs has both overloads). }
 function  Sched_CreateUserTask(entryPoint, appPml4: QWord;
-  isForeground, isJailed, forceRoot: Boolean; processName: PWord;
+  isForeground, isJailed, forceRoot: Boolean; grant: QWord; processName: PWord;
   imagePages: Cardinal; priority: Byte): Integer;
 
+function  Sched_GetThreadWaitingOn(index: Integer): Cardinal;
+procedure Sched_SetThreadWaitingOn(index: Integer; v: Cardinal);
+function  Sched_GetThreadReply(index: Integer): QWord;
+procedure Sched_SetThreadReply(index: Integer; v: QWord);
+function  Sched_GetThreadCaps(index: Integer): QWord;
+procedure Sched_SetThreadCaps(index: Integer; v: QWord);
 procedure Sched_TerminateTask(id: Integer);
 procedure Sched_TerminateCurrentTask;
 
@@ -196,7 +202,7 @@ implementation
 
 uses
   libc, kstring, prng, kstate, pmm, arch_hal, ipc, terminal,
-  scheduler_dispatch;
+  scheduler_dispatch, caps;
 
 { ── TThread — implementation only, no RTTI ──────────────────────────────── }
 type
@@ -209,8 +215,8 @@ type
     Padding1:       Byte;
     ParentId:       Integer;
     ExecutingOnCore:Integer;
-    PaddingNew:     Cardinal;
-    PaddingAlign:   QWord;
+    WaitingOn:      Cardinal;   { 0, or (thread being called) + 1: blocked in IpcCall }
+    ReplyValue:     QWord;      { what that thread answered }
     AppHeapBase:    QWord;
     KernelStackTop: QWord;
     AddrSpace:      QWord;   { [ARCH] address-space root (x86_64: PML4 phys) }
@@ -226,7 +232,8 @@ type
     VRuntime:       QWord;
     Priority:       Byte;
     TextColor:      Cardinal;
-    Padding3:       array[0..10] of Byte;
+    Caps:           QWord;   { rights, see caps.pas; took 8 of the former padding }
+    Padding3:       array[0..2] of Byte;
     FpuState:       array[0..511] of Byte;
   end;
   PThread = ^TThread;
@@ -510,6 +517,7 @@ begin
   St.Threads[0].AddrSpace       := KernelRoot;
   St.Threads[0].UID             := 0;
   St.Threads[0].GID             := 0;
+  St.Threads[0].Caps            := CAPS_ALL;
   St.Threads[0].TextColor       := $00FFFFFF;
   St.Threads[0].ParentId        := 0;
   St.Threads[0].ExecutingOnCore := 0;
@@ -851,7 +859,7 @@ begin
 end;
 
 function CreateUserTask(var s: TSchedState; entryPoint, appPml4: QWord;
-  isForeground, isJailed, forceRoot: Boolean; processName: PWord;
+  isForeground, isJailed, forceRoot: Boolean; grant: QWord; processName: PWord;
   imagePages: Cardinal; priority: Byte): Integer;
 var
   irq:           Boolean;
@@ -943,6 +951,18 @@ begin
   s.Threads[id].PhysPages     := 5 + imagePages;
   s.Threads[id].VirtPages     := 5 + imagePages;
 
+  s.Threads[id].WaitingOn := 0;
+  s.Threads[id].ReplyValue := 0;
+
+  { Rights: an explicit grant, or the creator's own. Never more than that. }
+  if (grant and CAPS_INHERIT) <> 0 then
+  begin
+    if currentParent >= 0 then s.Threads[id].Caps := s.Threads[currentParent].Caps
+    else s.Threads[id].Caps := 0;
+  end
+  else
+    s.Threads[id].Caps := grant;
+
   s.Threads[id].AppHeapBase :=
     PRNG_Next_Range($0000700000000000, $0000780000000000) and (not QWord($FFF));
 
@@ -997,11 +1017,11 @@ begin
 end;
 
 function Sched_CreateUserTask(entryPoint, appPml4: QWord;
-  isForeground, isJailed, forceRoot: Boolean; processName: PWord;
+  isForeground, isJailed, forceRoot: Boolean; grant: QWord; processName: PWord;
   imagePages: Cardinal; priority: Byte): Integer;
 begin
   Result := CreateUserTask(St, entryPoint, appPml4, isForeground, isJailed,
-    forceRoot, processName, imagePages, priority);
+    forceRoot, grant, processName, imagePages, priority);
   PublishState;
 end;
 
@@ -1222,6 +1242,42 @@ procedure Sched_SetThreadPhantomDead(index: Integer; v: Byte);
 var t: PThread;
 begin
   if ThreadAt(index, t) then t^.IsPhantomDead := v;
+end;
+
+function Sched_GetThreadWaitingOn(index: Integer): Cardinal;
+var t: PThread;
+begin
+  if ThreadAt(index, t) then Result := t^.WaitingOn else Result := 0;
+end;
+
+procedure Sched_SetThreadWaitingOn(index: Integer; v: Cardinal);
+var t: PThread;
+begin
+  if ThreadAt(index, t) then t^.WaitingOn := v;
+end;
+
+function Sched_GetThreadReply(index: Integer): QWord;
+var t: PThread;
+begin
+  if ThreadAt(index, t) then Result := t^.ReplyValue else Result := 0;
+end;
+
+procedure Sched_SetThreadReply(index: Integer; v: QWord);
+var t: PThread;
+begin
+  if ThreadAt(index, t) then t^.ReplyValue := v;
+end;
+
+function Sched_GetThreadCaps(index: Integer): QWord;
+var t: PThread;
+begin
+  if ThreadAt(index, t) then Result := t^.Caps else Result := 0;
+end;
+
+procedure Sched_SetThreadCaps(index: Integer; v: QWord);
+var t: PThread;
+begin
+  if ThreadAt(index, t) then t^.Caps := v;
 end;
 
 function Sched_GetThreadUID(index: Integer): Cardinal;
@@ -1562,11 +1618,11 @@ begin
 end;
 
 function Sched_CreateUserTask_Pas(entryPoint, appPml4: QWord;
-  isForeground, isJailed, forceRoot: Byte; processName: PWord;
+  isForeground, isJailed, forceRoot: Byte; grant: QWord; processName: PWord;
   imagePages: Cardinal; priority: Byte): Integer; cdecl; public name 'Sched_CreateUserTask_Pas';
 begin
   Sched_CreateUserTask_Pas := Sched_CreateUserTask(entryPoint, appPml4,
-    isForeground <> 0, isJailed <> 0, forceRoot <> 0, processName,
+    isForeground <> 0, isJailed <> 0, forceRoot <> 0, grant, processName,
     imagePages, priority);
 end;
 

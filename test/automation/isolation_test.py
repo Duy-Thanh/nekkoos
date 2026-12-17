@@ -19,6 +19,7 @@ CASES = [
     ("x", "executing data faults (NX)", True),
     ("g", "guard page faults", True),
     ("p", "syscall refuses a buffer that runs off a mapping", False),
+    ("c", "root without the capability cannot map MMIO", "cap"),
 ]
 
 
@@ -31,9 +32,33 @@ def run_case(res, key, name, fatal):
     st.type_text(key)
     st.wait_quiet(timeout=15, quiet_for=2)
     out = st.tail_since_bytes(offset).replace("\r", "")
-    refused = "IN RING 3" in out if fatal else "OK range refused" in out
+    if fatal == "cap":
+        refused = "capability dropped" in out
+    else:
+        refused = "IN RING 3" in out if fatal else "OK range refused" in out
     res.record(name, refused and "BAD" not in out,
                "" if refused and "BAD" not in out else repr(out[-200:]))
+
+
+def run_rpc_case(res):
+    """Synchronous IPC: call answered, forged reply refused, unanswered call times out."""
+    offset = st.serial_size()
+    st.type_text("daemon rpctest.exe\n")
+    if not st.wait_for(r"rpctest server ready", timeout=20, window=200):
+        res.record("sync IPC: server started", False, "rpctest.exe did not start")
+        return
+    st.type_text("run isotest.exe\n")
+    if not st.wait_for(r"isotest ready", timeout=20, window=200):
+        res.record("sync IPC: client started", False, "isotest.exe did not start")
+        return
+    st.type_text("r")
+    st.wait_for(r"call timed out|BAD", timeout=25, window=400)
+    out = st.tail_since_bytes(offset).replace("\r", "")
+    for needle, name in (("OK call answered", "sync IPC: call is answered"),
+                         ("OK forged reply refused", "sync IPC: a reply from a stranger is refused"),
+                         ("OK call timed out", "sync IPC: an unanswered call times out")):
+        res.record(name, needle in out and "BAD" not in out,
+                   "" if needle in out and "BAD" not in out else repr(out[-200:]))
 
 
 def main():
@@ -57,6 +82,7 @@ def main():
             st.die("Login flow failed")
         for case in CASES:
             run_case(res, *case)
+        run_rpc_case(res)
         ok, out = st.run_cmd("uname", quiet_for=1.5)
         res.record("system still works afterwards", "NekkoOS Microkernel" in out)
     finally:

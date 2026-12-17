@@ -1,6 +1,6 @@
 # Kế hoạch đại tu: microkernel thật và bỏ PE
 
-Trạng thái: **G0, G1, G2 và G3a (app sang ELF) đã xong** (2026-12-17, x86_64; ARM64 chưa build lại). G3b trở đi chưa làm.
+Trạng thái: **G0, G1, G2, G3, G4a (capability) và G4b (IPC call/reply) đã xong** (2026-12-17, x86_64; ARM64 chưa build lại). G4c (boot bundle) và G5 trở đi chưa làm.
 Cả ba quyết định ở §5 đã được chấp thuận: ELF, capability, ARM64 được phép lệch.
 §1 mô tả hiện trạng **trước** G0/G1/G2.
 
@@ -101,13 +101,22 @@ Mỗi giai đoạn kết thúc ở trạng thái boot được, `make test` và 
 - Đổi `Hardware.asm` sang SysV. Xoá `pe_loader` và `strip_coff_relocs.py`.
 
 Kết quả G3a (app): mọi app là ELF64 tĩnh, link bằng `ld.lld` với `src/user/x86_64/crt0.asm`; `pe_loader` đã xoá.
-Còn G3b: kernel và bootloader. Lộ ra khi làm, **chưa sửa**: `cd ..` từ thư mục con không lên được thư mục cha
+G3b (kernel): `Kernel.exe` là ELF64 static-PIE (SysV, `-Cg`, `ld.lld -pie`); `Hardware.asm` đã sang SysV; bootloader
+(vẫn PE/UEFI) nạp PT_LOAD, áp reloc `R_X86_64_RELATIVE` (giữ KASLR) và gọi `KernelMain` qua thunk `CallKernel`
+(Win64 → SysV). `strip_coff_relocs.py` còn giữ vì chỉ `boot.o` còn là COFF. Lộ ra khi làm G3a, **chưa sửa**: `cd ..` từ thư mục con không lên được thư mục cha
 (có từ trước G3).
 
 **G4. Cơ chế mà server cần**
 - IPC đồng bộ call/reply, người gửi do kernel xác nhận, chia sẻ bộ nhớ qua cấp quyền.
 - Capability (handle) cho endpoint, cổng, MMIO, IRQ, DMA, thay cho `UID = 0`.
 - Bootloader nạp một **boot bundle** (các server đầu) để kernel không cần đọc FAT16 lúc boot.
+
+Kết quả G4a: `caps.pas` định nghĩa 11 quyền; mỗi thread có `Caps`; mọi kiểm tra `isKing`/`UID = 0` trong syscall và
+"là daemon FAT16" (gửi ATA) đã thành kiểm quyền; ACPI/ATA/FAT16/Mouse chỉ nhận quyền cần thiết; syscall 104 bỏ quyền.
+Kết quả G4b: syscall 105-107. `IpcCall` đi qua đúng các kiểm tra của `Send` (hàm `SendChecked`), ghi trạng thái chờ vào thread
+**trước** khi gửi nên câu trả lời không thể đến sớm hơn; `IpcReply` chỉ được chấp nhận từ thread mà lời gọi nhắm tới
+(kernel ghi `WaitingOn`), nên không thể giả mạo; quá 5 s thì tự bỏ. Test: `isolation_test.py` với `rpctest.exe`.
+Chưa làm: handle cho endpoint/IRQ (vẫn địa chỉ bằng thread id), boot bundle. S4/S5 của §1 vẫn mở.
 
 **G5. Đưa dịch vụ ra Ring 3**, theo thứ tự ít phụ thuộc trước:
 1. Shell builtin trong kernel (syscall 88) chuyển vào `shell_app`.

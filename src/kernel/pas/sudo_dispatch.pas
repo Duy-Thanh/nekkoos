@@ -42,7 +42,7 @@ function Sudo_Dispatch_Pas(id: Integer; ctx: Pointer): Integer; cdecl;
 implementation
 
 uses arch_interface, libc, kstring, console, heap, kerncrypto, passwd_parser,
-  syscall_security, syscall_impl, syscall_core, arch_hal, pmm, scheduler, fat16_kernel, program_loader;
+  syscall_security, syscall_impl, syscall_core, arch_hal, pmm, scheduler, fat16_kernel, program_loader, caps;
 
 const
   RET_DENIED     = 0;
@@ -399,7 +399,7 @@ begin
       Exit;
     end;
 
-    Program_LoadAndRun(rawData, appFileSize, False, False, True, appName, 1);
+    Program_LoadAndRun(rawData, appFileSize, False, False, True, CAPS_ALL, appName, 1);
     Heap_Free(passBuf);
     Ctx_SetRet(ctx, RET_OK);
     Exit;

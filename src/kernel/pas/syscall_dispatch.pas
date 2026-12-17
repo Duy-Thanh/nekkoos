@@ -35,7 +35,7 @@ implementation
 
 uses arch_interface, console, kstring, libc, pmm, scheduler, ipc, ipc_kernel,
   ata_kernel, fat16_kernel, kstate, syscall_security, syscall_impl, syscall_core, arch_hal,
-  internal_shell, sudo_dispatch;
+  internal_shell, sudo_dispatch, caps;
 
 const
   PRIVILEGED_DEAD = QWord($DEAD);
@@ -82,17 +82,79 @@ begin
   PCardinal(info + 51)^ := Sched_GetThreadVirtPages(t);
 end;
 
+{ How long IpcCall waits for an answer before giving up. }
+const
+  CALL_TIMEOUT_MS = 5000;
+
+{ The checks every message goes through, shared by Send (5) and Call (105).
+  Returns 0 when refused (or the queue is full), 1 when queued, 2 when a jailed
+  sender was caught talking to the kernel (the message is dropped and the
+  sender is marked for death). waitUntil <> 0 makes the sender block in a
+  call until that tick: the wait is recorded BEFORE the message goes out, so
+  an answer can never beat it. }
+function SendChecked(id: Integer; callerCaps: QWord; receiverId, msgType: Cardinal;
+  payload, waitUntil: QWord): Integer;
+var
+  irq: Boolean;
+begin
+  SendChecked := 0;
+  if (receiverId >= Cardinal(Sched_GetThreadCount)) or
+     (Sched_GetThreadActive(Integer(receiverId)) = 0) then Exit;
+  if (waitUntil <> 0) and (receiverId = Cardinal(id)) then Exit;
+  if (Sched_GetThreadJailed(id) = 1) and ((receiverId = 0) or (receiverId = 1)) then
+  begin
+    Sched_SetThreadPhantomDead(id, 1);
+    if waitUntil = 0 then SendChecked := 2;
+    Exit;
+  end;
+  { Kill / shutdown / reboot messages need the right to send them; otherwise
+    any user could tell the ACPI daemon to power the machine off. }
+  if (IsPrivilegedIpcType(msgType) <> 0) and ((callerCaps and CAP_IPC_PRIV) = 0) then Exit;
+  { Raw sector access to the ATA daemon needs CAP_ATA_RAW, a right the kernel
+    gave to the FAT16 daemon when it spawned it. }
+  if (Ata_GetDaemonId <> 0) and (receiverId = Ata_GetDaemonId) and
+     ((callerCaps and CAP_ATA_RAW) = 0) then Exit;
+
+  if waitUntil <> 0 then
+  begin
+    irq := Sched_AcquireSchedLockSafe;
+    Sched_SetThreadWaitingOn(id, receiverId + 1);
+    Sched_SetThreadWakeUpTick(id, waitUntil);
+    Sched_SetThreadActive(id, 2);
+    Sched_ReleaseSchedLockSafe(irq);
+  end;
+
+  if IpcK_Send(msgType, Cardinal(id), receiverId, payload) then
+  begin
+    irq := Sched_AcquireSchedLockSafe;
+    { A thread blocked in a call is not woken by unrelated messages; only
+      its answer (or the timeout) releases it. }
+    if (Sched_GetThreadActive(Integer(receiverId)) = 2) and
+       (Sched_GetThreadWaitingOn(Integer(receiverId)) = 0) then
+      Sched_SetThreadActive(Integer(receiverId), 1);
+    Sched_SetThreadVRuntime(Integer(receiverId), Sched_GetThreadVRuntime(id));
+    Sched_ReleaseSchedLockSafe(irq);
+    SendChecked := 1;
+  end
+  else if waitUntil <> 0 then
+  begin
+    irq := Sched_AcquireSchedLockSafe;
+    Sched_SetThreadWaitingOn(id, 0);
+    Sched_SetThreadActive(id, 1);
+    Sched_ReleaseSchedLockSafe(irq);
+  end;
+end;
+
 function SyscallHandler(currentRsp: QWord): QWord; cdecl; public name 'SyscallHandler';
 var
   ctx: PQWord;
   syscallId, currentTicks: QWord;
   id: Integer;
-  isKing: Boolean;
+  caps: QWord;
   switched: Boolean;       { True once `switchedRsp` holds a real new RSP. }
   switchedRsp: QWord;
   irq: Boolean;
   receiverId, msgType, targetId: Cardinal;
-  sendSuccess, isFat16Daemon: Boolean;
   outMsg: PByte;
   rType, rSender: Cardinal;
   rPayload: QWord;
@@ -131,7 +193,7 @@ begin
     Exit;
   end;
 
-  isKing := Sched_GetThreadUID(id) = 0;
+  caps := Sched_GetThreadCaps(id);
 
   { A jailed process that has been caught misbehaving still gets "answers",
     but nothing real: this is the phantom sandbox. }
@@ -196,61 +258,27 @@ begin
     { 4: keyboard read. The ONE case whose helper returns a real RSP. }
     4:
       begin
-        switchedRsp := Disp_KeyboardRead(id, isKing, ctx, currentRsp);
+        switchedRsp := Disp_KeyboardRead(id, False, ctx, currentRsp);
         switched := True;
       end;
 
     { 5: send IPC }
     5:
       begin
-        receiverId := Cardinal(Ctx_GetArg(ctx, 1));
-        msgType := Cardinal(Ctx_GetArg(ctx, 2));
-
-        if (receiverId >= Cardinal(Sched_GetThreadCount)) or
-           (Sched_GetThreadActive(Integer(receiverId)) = 0) then
-          Ctx_SetRet(ctx, 0)
-        else if (Sched_GetThreadJailed(id) = 1) and ((receiverId = 0) or (receiverId = 1)) then
-        begin
-          Sched_SetThreadPhantomDead(id, 1);
-          Ctx_SetRet(ctx, 1);
-        end
-        else if (IsPrivilegedIpcType(msgType) <> 0) and (Sched_GetThreadUID(id) <> 0) then
-          { Kill / shutdown / reboot messages are root-only; otherwise any user
-            could tell the ACPI daemon to power the machine off. }
-          Ctx_SetRet(ctx, 0)
+        if SendChecked(id, caps, Cardinal(Ctx_GetArg(ctx, 1)), Cardinal(Ctx_GetArg(ctx, 2)),
+             Ctx_GetArg(ctx, 3), 0) <> 0 then
+          Ctx_SetRet(ctx, 1)       { sent (or a jailed sender, silently dropped) }
         else
-        begin
-          isFat16Daemon := (Fat16K_GetTrustedThreadId >= 0) and (Fat16K_GetTrustedThreadId = id);
-          { Raw sector access to the ATA daemon is for the FAT16 daemon alone.
-            The daemon is identified by the thread id the kernel recorded when
-            it spawned it, never by its (user-chosen) name. }
-          if (Ata_GetDaemonId <> 0) and (receiverId = Ata_GetDaemonId) and (not isFat16Daemon) then
-            Ctx_SetRet(ctx, 0)
-          else
-          begin
-            sendSuccess := IpcK_Send(msgType, Cardinal(id), receiverId, Ctx_GetArg(ctx, 3));
-            if sendSuccess then
-            begin
-              irq := Sched_AcquireSchedLockSafe;
-              if Sched_GetThreadActive(Integer(receiverId)) = 2 then
-                Sched_SetThreadActive(Integer(receiverId), 1);
-              Sched_SetThreadVRuntime(Integer(receiverId), Sched_GetThreadVRuntime(id));
-              Sched_ReleaseSchedLockSafe(irq);
-              Ctx_SetRet(ctx, 1);
-            end
-            else
-              Ctx_SetRet(ctx, 0);    { queue full: the caller retries }
-          end;
-        end;
+          Ctx_SetRet(ctx, 0);      { refused, or queue full: the caller retries }
       end;
 
     { 6: allocate heap pages }
-    6: Ctx_SetRet(ctx, Disp_AllocateHeap(id, Ctx_GetArg(ctx, 1), isKing));
+    6: Ctx_SetRet(ctx, Disp_AllocateHeap(id, Ctx_GetArg(ctx, 1), (caps and CAP_BIGMEM) <> 0));
 
     { 7: grant an I/O port }
     7:
       begin
-        Disp_GrantPortAccess(Word(Ctx_GetArg(ctx, 1)), id, isKing);
+        Disp_GrantPortAccess(Word(Ctx_GetArg(ctx, 1)), id, (caps and CAP_IOPORT) <> 0);
         Ctx_SetRet(ctx, 1);
       end;
 
@@ -286,7 +314,7 @@ begin
         else
         begin
           irq := Sched_AcquireSchedLockSafe;
-          FillProcessInfo(PByte(outPtr), targetId, isKing or (targetId = Cardinal(id)));
+          FillProcessInfo(PByte(outPtr), targetId, ((caps and CAP_PROCINFO) <> 0) or (targetId = Cardinal(id)));
           Sched_ReleaseSchedLockSafe(irq);
           Ctx_SetRet(ctx, 1);
         end;
@@ -296,25 +324,85 @@ begin
     11: Ctx_SetRet(ctx, kstate_AcpiRsdp);
 
     { 12: map physical memory }
-    12: Disp_MapPhysicalMemory(id, isKing, ctx);
+    12: Disp_MapPhysicalMemory(id, (caps and CAP_MMIO) <> 0, ctx);
 
     { 102: DMA buffer for a driver daemon; physical address in the second result }
-    102: Disp_AllocDma(id, isKing, ctx);
+    102: Disp_AllocDma(id, (caps and CAP_DMA) <> 0, ctx);
 
     { 103: free pages of the caller's own memory }
     103: Disp_FreeMem(id, ctx);
+
+    { 105: IpcCall(receiver, type, payload): send, then block until the receiver
+      answers with 106 or CALL_TIMEOUT_MS passes. Returns 1 once queued (the
+      outcome is read with 107), 0 if refused. }
+    105:
+      begin
+        if SendChecked(id, caps, Cardinal(Ctx_GetArg(ctx, 1)), Cardinal(Ctx_GetArg(ctx, 2)),
+             Ctx_GetArg(ctx, 3), currentTicks + MsToTicks(CALL_TIMEOUT_MS)) = 1 then
+        begin
+          Ctx_SetRet(ctx, 1);
+          switchedRsp := Sched_SwitchTask(currentRsp);
+          switched := True;
+        end
+        else
+          Ctx_SetRet(ctx, 0);
+      end;
+
+    { 106: IpcReply(client, value). Only the thread the client called may
+      answer it: the kernel recorded that when the call was made. }
+    106:
+      begin
+        targetId := Cardinal(Ctx_GetArg(ctx, 1));
+        Ctx_SetRet(ctx, 0);
+        if targetId < Cardinal(Sched_GetThreadCount) then
+        begin
+          irq := Sched_AcquireSchedLockSafe;
+          if (Sched_GetThreadWaitingOn(Integer(targetId)) = Cardinal(id) + 1) and
+             (Sched_GetThreadActive(Integer(targetId)) = 2) then
+          begin
+            Sched_SetThreadReply(Integer(targetId), Ctx_GetArg(ctx, 2));
+            Sched_SetThreadWaitingOn(Integer(targetId), 0);
+            Sched_SetThreadActive(Integer(targetId), 1);
+            Ctx_SetRet(ctx, 1);
+          end;
+          Sched_ReleaseSchedLockSafe(irq);
+        end;
+      end;
+
+    { 107: outcome of the last 105: 1 and the answer (second result), or 0 on timeout. }
+    107:
+      begin
+        if Sched_GetThreadWaitingOn(id) <> 0 then
+        begin
+          Sched_SetThreadWaitingOn(id, 0);
+          Ctx_SetRet(ctx, 0);
+          Ctx_SetRet2(ctx, 0);
+        end
+        else
+        begin
+          Ctx_SetRet(ctx, 1);
+          Ctx_SetRet2(ctx, Sched_GetThreadReply(id));
+        end;
+      end;
+
+    { 104: keep only the given rights (a thread can shed rights, never gain) }
+    104:
+      begin
+        Sched_SetThreadCaps(id, caps and Ctx_GetArg(ctx, 1));
+        Ctx_SetRet(ctx, caps and Ctx_GetArg(ctx, 1));
+      end;
 
     { 13: hardware report }
     13:
       begin
         hwType := Cardinal(Ctx_GetArg(ctx, 1));
-        if not isKing then
+        if (caps and CAP_HWINFO) = 0 then
         begin
           Sched_SetThreadPhantomDead(id, 1);
           Ctx_SetRet(ctx, 0);
         end
         else
-          Ctx_SetRet(ctx, Disp_HardwareReport(hwType, Ctx_GetArg(ctx, 2), isKing));
+          Ctx_SetRet(ctx, Disp_HardwareReport(hwType, Ctx_GetArg(ctx, 2), True));
       end;
 
     { 14: PID by name }
@@ -341,7 +429,7 @@ begin
       end;
 
     { 50: map the framebuffer }
-    50: Disp_MapFramebuffer(id, isKing, ctx);
+    50: Disp_MapFramebuffer(id, (caps and CAP_FRAMEBUFFER) <> 0, ctx);
 
     { 51: framebuffer geometry }
     51: Ctx_SetRet(ctx, Disp_FramebufferDims(PQWord(Ctx_GetArg(ctx, 1)),
@@ -349,14 +437,14 @@ begin
 
     { 52: redirect terminal output }
     52:
-      if not isKing then
+      if (caps and CAP_FRAMEBUFFER) = 0 then
       begin
         Sched_SetThreadPhantomDead(id, 1);
         Ctx_SetRet(ctx, 0);
       end
       else
         Ctx_SetRet(ctx, Disp_RedirectFramebuffer(Ctx_GetArg(ctx, 1), Cardinal(Ctx_GetArg(ctx, 2)),
-          Cardinal(Ctx_GetArg(ctx, 3)), Cardinal(Ctx_GetArg(ctx, 4)), isKing));
+          Cardinal(Ctx_GetArg(ctx, 3)), Cardinal(Ctx_GetArg(ctx, 4)), True));
 
     { 60 / 61: shared ATA hardware lock for ATA.EXE }
     60:
@@ -371,7 +459,7 @@ begin
       end;
 
     { 88: kernel builtin shell }
-    88: InternalShell_Dispatch(id, currentTicks, isKing, ctx);
+    88: InternalShell_Dispatch(id, currentTicks, caps, ctx);
 
     { 89: my UID }
     89: Ctx_SetRet(ctx, Sched_GetThreadUID(id));
