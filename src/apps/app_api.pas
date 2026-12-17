@@ -96,6 +96,9 @@ procedure App_ReportHardware(tid: Cardinal; a, b: QWord);
 function  App_GetPIDByName(name: PWord): LongInt;
 procedure App_ResetCursor;
 function  App_RequestFramebuffer: QWord;
+{ Console server only: take over the text screen. Returns the address of the
+  output ring (0 = refused); `cursor` is the text cursor at that moment. }
+function  App_ConsoleAttach(out cursor: QWord): QWord;
 function  App_GetScreenInfo(out w, h, ppsl: QWord): LongInt;
 { Create a shared buffer owned by destPid (0 = the caller's own).
   Args: destPid in RCX, page count in RDX, out-pointer in R8. The kernel
@@ -399,6 +402,12 @@ begin App_GetPIDByName := LongInt(Sys(14, QWord(name), 0, 0, 0)); end;
 
 procedure App_ResetCursor;
 begin Sys(399, 0, 0, 0, 0); end;
+
+function App_ConsoleAttach(out cursor: QWord): QWord;
+begin
+  cursor := 0;
+  App_ConsoleAttach := SysPair(117, 0, 0, @cursor);
+end;
 
 function App_RequestFramebuffer: QWord;
 begin App_RequestFramebuffer := Sys(50, 0, 0, 0, 0); end;

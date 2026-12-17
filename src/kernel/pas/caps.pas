@@ -39,6 +39,8 @@ const
 
   CAP_KILL         = QWord($1000);   { terminate another thread (power server only) }
 
+  CAP_CONSOLE      = QWord($2000);   { syscall 117: take over the text screen (console server only) }
+
   { Deliberately NOT part of CAPS_ALL: only the auth server is spawned with it. }
   CAPS_ALL         = QWord($07FF);
   { Passed where a mask is expected: "give the child its parent's rights". }

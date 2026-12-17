@@ -402,6 +402,10 @@ begin
 
   SpawnDaemon(W('CLOCK.EXE'), False, 3, CAP_IOPORT);
 
+  { The console server takes over drawing text (see console_app.pas). Without
+    it the kernel keeps drawing, so it is not required. }
+  SpawnDaemon(W('CONSOLE.EXE'), False, 3, CAP_FRAMEBUFFER or CAP_BIGMEM or CAP_CONSOLE);
+
   { PCI listing is a server of its own; nothing depends on it, so it is optional. }
   SpawnDaemon(W('PCI.EXE'), False, 3, CAP_IOPORT);
 

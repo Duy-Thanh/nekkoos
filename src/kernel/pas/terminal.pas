@@ -20,11 +20,13 @@ unit terminal;
 
 interface
 
-const
-  TERM_SCALE        = 2;
-  TERM_CHAR_WIDTH   = 8 * TERM_SCALE;   { 16 pixels }
-  TERM_CHAR_HEIGHT  = 8 * TERM_SCALE;   { 16 pixels }
-  TERM_LINE_SPACING = 2 * TERM_SCALE;   { 4 pixels  }
+{ Hand the screen to the console server. `base` is a ring: one header page
+  (tail written by the server, head by us, dropped count, wake flag) followed
+  by `cap` 8-byte entries. While a ring is set nothing is drawn here; the
+  serial mirror keeps working. nil takes the screen back (and clears it). }
+procedure Terminal_SetSink_Pas(base: Pointer; cap: QWord); cdecl; public name 'Terminal_SetSink_Pas';
+{ 1 once if the server has to be woken since the last call. }
+function Terminal_TakeWake_Pas: Byte; cdecl; public name 'Terminal_TakeWake_Pas';
 
 { --- State setters (called from C# Init / EnableShadowBuffer) --- }
 procedure Terminal_SetFB_Pas(aFb: Pointer; aWidth, aHeight, aScanLine: Cardinal);
@@ -73,6 +75,8 @@ procedure Terminal_SetCursor_Pas(aX, aY: Cardinal);
 
 implementation
 
+uses termfont, spinlock, arch_interface;
+
 { External libc primitives already in libc.pas }
 procedure MemSet_Pas(dest: Pointer; value: Byte; count: Cardinal);
   cdecl; external name 'MemSet_Pas';
@@ -100,6 +104,52 @@ var
   CbSetColor        : procedure(color: Cardinal); cdecl = nil;
 
 { ------------------------------------------------------------------ }
+{ Ring towards the console server                                     }
+{ Entry: bits 0-15 character, 16-23 kind (0 char, 1 clear, 2 home),   }
+{ 32-55 colour. Header: [0] tail, [1] head, [2] dropped, [3] wake.    }
+{ ------------------------------------------------------------------ }
+const
+  SINK_KIND_CHAR  = 0;
+  SINK_KIND_CLEAR = 1;
+  SINK_KIND_HOME  = 2;
+  SINK_ENTRIES_AT = 512;   { QWords: the header takes one page }
+
+var
+  SinkBase : PQWord = nil;
+  SinkCap  : QWord = 0;
+  SinkHead : QWord = 0;
+  SinkLock : Cardinal = 0;
+  SinkWake : Boolean = False;
+
+procedure SinkPush(kind: Byte; c: Word; color: Cardinal);
+var
+  were: Byte;
+  tail: QWord;
+begin
+  were := Spinlock_AcquireSafe_Pas(@SinkLock);
+  if SinkBase <> nil then
+  begin
+    tail := SinkBase[0];            { written by the server: not trusted }
+    if SinkHead - tail >= SinkCap then
+      Inc(SinkBase[2])
+    else
+    begin
+      SinkBase[SINK_ENTRIES_AT + (SinkHead mod SinkCap)] :=
+        QWord(c) or (QWord(kind) shl 16) or (QWord(color and $FFFFFF) shl 32);
+      Inc(SinkHead);
+      Arch_StoreFence;
+      SinkBase[1] := SinkHead;
+      if SinkBase[3] = 0 then
+      begin
+        SinkBase[3] := 1;
+        SinkWake := True;
+      end;
+    end;
+  end;
+  Spinlock_ReleaseSafe_Pas(@SinkLock, were);
+end;
+
+{ ------------------------------------------------------------------ }
 { Helpers                                                             }
 { ------------------------------------------------------------------ }
 
@@ -116,114 +166,6 @@ begin
   BootColor := color;           { always update boot fallback }
   if Assigned(CbSetColor) then
     CbSetColor(color);
-end;
-
-{ ------------------------------------------------------------------ }
-{ Font — 8x8 bitmap packed as QWord, one byte per row (top = LSB)    }
-{ Identical bitmaps to the C# GetFontBitmap switch.                  }
-{ ------------------------------------------------------------------ }
-function GetFontBitmap(c: Word): QWord; inline;
-begin
-  if (c < $20) or (c > $7E) then begin GetFontBitmap := 0; Exit; end;
-  case c of
-    Ord('A'): GetFontBitmap := QWord($0042427E42422418);
-    Ord('B'): GetFontBitmap := QWord($0078444478444478);
-    Ord('C'): GetFontBitmap := QWord($003C42404040423C);
-    Ord('D'): GetFontBitmap := QWord($0078444242424478);
-    Ord('E'): GetFontBitmap := QWord($007E40407C40407E);
-    Ord('F'): GetFontBitmap := QWord($004040407C40407E);
-    Ord('G'): GetFontBitmap := QWord($003C42424E40423C);
-    Ord('H'): GetFontBitmap := QWord($004242427E424242);
-    Ord('I'): GetFontBitmap := QWord($003C18181818183C);
-    Ord('J'): GetFontBitmap := QWord($003048480808081C);
-    Ord('K'): GetFontBitmap := QWord($0044485060504844);
-    Ord('L'): GetFontBitmap := QWord($007E404040404040);
-    Ord('M'): GetFontBitmap := QWord($00424242425A6642);
-    Ord('N'): GetFontBitmap := QWord($004242464A526242);
-    Ord('O'): GetFontBitmap := QWord($003C42424242423C);
-    Ord('P'): GetFontBitmap := QWord($004040407C42427C);
-    Ord('Q'): GetFontBitmap := QWord($003A444A4242423C);
-    Ord('R'): GetFontBitmap := QWord($004448507C42427C);
-    Ord('S'): GetFontBitmap := QWord($003C42023C40423C);
-    Ord('T'): GetFontBitmap := QWord($001818181818187E);
-    Ord('U'): GetFontBitmap := QWord($003C424242424242);
-    Ord('V'): GetFontBitmap := QWord($0018242442424242);
-    Ord('W'): GetFontBitmap := QWord($0042665A42424242);
-    Ord('X'): GetFontBitmap := QWord($0042241818182442);
-    Ord('Y'): GetFontBitmap := QWord($0018181818182442);
-    Ord('Z'): GetFontBitmap := QWord($007E40201008047E);
-    Ord('a'): GetFontBitmap := QWord($003F423E023C0000);
-    Ord('b'): GetFontBitmap := QWord($005C6242625C4040);
-    Ord('c'): GetFontBitmap := QWord($003C4240423C0000);
-    Ord('d'): GetFontBitmap := QWord($003B4642463A0202);
-    Ord('e'): GetFontBitmap := QWord($003C407E423C0000);
-    Ord('f'): GetFontBitmap := QWord($001010107C10120C);
-    Ord('g'): GetFontBitmap := QWord($3844023E463A0000);
-    Ord('h'): GetFontBitmap := QWord($00424242625C4040);
-    Ord('i'): GetFontBitmap := QWord($0038101010300010);
-    Ord('j'): GetFontBitmap := QWord($38440404040C0004);
-    Ord('k'): GetFontBitmap := QWord($0044487048444040);
-    Ord('l'): GetFontBitmap := QWord($000C121010101018);
-    Ord('m'): GetFontBitmap := QWord($00525252526C0000);
-    Ord('n'): GetFontBitmap := QWord($00424242625C0000);
-    Ord('o'): GetFontBitmap := QWord($003C4242423C0000);
-    Ord('p'): GetFontBitmap := QWord($405C6242625C0000);
-    Ord('q'): GetFontBitmap := QWord($023A4642463A0000);
-    Ord('r'): GetFontBitmap := QWord($0040404064580000);
-    Ord('s'): GetFontBitmap := QWord($003C023C403C0000);
-    Ord('t'): GetFontBitmap := QWord($000C121010103C10);
-    Ord('u'): GetFontBitmap := QWord($003B464242420000);
-    Ord('v'): GetFontBitmap := QWord($0018242442420000);
-    Ord('w'): GetFontBitmap := QWord($00245A5A5A420000);
-    Ord('x'): GetFontBitmap := QWord($0042241824420000);
-    Ord('y'): GetFontBitmap := QWord($3844023E42420000);
-    Ord('z'): GetFontBitmap := QWord($007E2010087E0000);
-    Ord('0'): GetFontBitmap := QWord($003C4262524A463C);
-    Ord('1'): GetFontBitmap := QWord($003E080808083808);
-    Ord('2'): GetFontBitmap := QWord($007E40300C02423C);
-    Ord('3'): GetFontBitmap := QWord($003C42021C02423C);
-    Ord('4'): GetFontBitmap := QWord($0004047E4424140C);
-    Ord('5'): GetFontBitmap := QWord($003C4202027C407E);
-    Ord('6'): GetFontBitmap := QWord($003C42427C40201C);
-    Ord('7'): GetFontBitmap := QWord($001010100804027E);
-    Ord('8'): GetFontBitmap := QWord($003C42423C42423C);
-    Ord('9'): GetFontBitmap := QWord($003804023E42423C);
-    Ord('!'): GetFontBitmap := QWord($0018001818181818);
-    Ord('@'): GetFontBitmap := QWord($003C425A56524C38);
-    Ord('#'): GetFontBitmap := QWord($00247E24247E2400);
-    Ord('$'): GetFontBitmap := QWord($00183E083E143E18);
-    Ord('%'): GetFontBitmap := QWord($0046261008646200);
-    Ord('^'): GetFontBitmap := QWord($0000000042241800);
-    Ord('&'): GetFontBitmap := QWord($003A443A14281020);
-    Ord('*'): GetFontBitmap := QWord($0000663CFF3C6600);
-    Ord('('): GetFontBitmap := QWord($0008102020100800);
-    Ord(')'): GetFontBitmap := QWord($0010080404081000);
-    Ord('-'): GetFontBitmap := QWord($000000007E000000);
-    Ord('_'): GetFontBitmap := QWord($007E000000000000);
-    Ord('='): GetFontBitmap := QWord($0000007E007E0000);
-    Ord('+'): GetFontBitmap := QWord($000018187E181800);
-    Ord('['): GetFontBitmap := QWord($003C202020203C00);
-    Ord(']'): GetFontBitmap := QWord($003C040404043C00);
-    Ord('{'): GetFontBitmap := QWord($000E1030100E0000);
-    Ord('}'): GetFontBitmap := QWord($0070080C08700000);
-    Ord('\'): GetFontBitmap := QWord($0004081020400000);
-    Ord('|'): GetFontBitmap := QWord($0018181818181800);
-    Ord(';'): GetFontBitmap := QWord($2010100010100000);
-    Ord(':'): GetFontBitmap := QWord($0000101000101000);
-    Ord(''''): GetFontBitmap := QWord($0000000000081030);
-    Ord('"'): GetFontBitmap := QWord($0000000000242466);
-    Ord(','): GetFontBitmap := QWord($2010100000000000);
-    Ord('<'): GetFontBitmap := QWord($0008102040201008);
-    Ord('.'): GetFontBitmap := QWord($0000101000000000);
-    Ord('>'): GetFontBitmap := QWord($0010080402040810);
-    Ord('/'): GetFontBitmap := QWord($0040201008040000);
-    Ord('?'): GetFontBitmap := QWord($0018001804443800);
-    Ord('`'): GetFontBitmap := QWord($0000000000201008);
-    Ord('~'): GetFontBitmap := QWord($00000000324C0000);
-    Ord(' '): GetFontBitmap := QWord($0000000000000000);
-  else
-    GetFontBitmap := 0;
-  end;
 end;
 
 { ------------------------------------------------------------------ }
@@ -303,6 +245,12 @@ begin
   begin
     if c = Ord(#10) then CbSerialWriteChar(Ord(#13));
     CbSerialWriteChar(Byte(c));
+  end;
+
+  if SinkBase <> nil then
+  begin
+    SinkPush(SINK_KIND_CHAR, c, GetFgColor);
+    Exit;
   end;
 
   lineHeight := TERM_CHAR_HEIGHT + TERM_LINE_SPACING;
@@ -422,6 +370,11 @@ var
   dest: PCardinal;
 begin
   BgColor := color;
+  if SinkBase <> nil then
+  begin
+    SinkPush(SINK_KIND_CLEAR, 0, color);
+    Exit;
+  end;
   if (Fb = nil) or (ScanLine = 0) or (FbHeight = 0) then Exit;
   totalPixels := QWord(ScanLine) * QWord(FbHeight);
   if Backbuffer <> nil then
@@ -529,8 +482,48 @@ end;
 
 procedure Terminal_SetCursor_Pas(aX, aY: Cardinal); cdecl;
 begin
+  if SinkBase <> nil then
+  begin
+    if (aX = 0) and (aY = 0) then SinkPush(SINK_KIND_HOME, 0, 0);
+    Exit;
+  end;
   CursorX := aX;
   CursorY := aY;
+end;
+
+procedure Terminal_SetSink_Pas(base: Pointer; cap: QWord); cdecl;
+var
+  were: Byte;
+begin
+  were := Spinlock_AcquireSafe_Pas(@SinkLock);
+  if (base <> nil) and (cap <> 0) then
+  begin
+    SinkCap := cap;
+    SinkHead := PQWord(base)[1];
+    PQWord(base)[0] := SinkHead;     { a new server starts at the present }
+    PQWord(base)[3] := 0;
+    SinkWake := False;
+    SinkBase := PQWord(base);
+    Spinlock_ReleaseSafe_Pas(@SinkLock, were);
+  end
+  else
+  begin
+    SinkBase := nil;
+    SinkWake := False;
+    Spinlock_ReleaseSafe_Pas(@SinkLock, were);
+    { The server drew straight onto the screen; our copy is stale. }
+    Terminal_Clear_Pas(BgColor);
+  end;
+end;
+
+function Terminal_TakeWake_Pas: Byte; cdecl;
+var
+  were: Byte;
+begin
+  were := Spinlock_AcquireSafe_Pas(@SinkLock);
+  if SinkWake then Terminal_TakeWake_Pas := 1 else Terminal_TakeWake_Pas := 0;
+  SinkWake := False;
+  Spinlock_ReleaseSafe_Pas(@SinkLock, were);
 end;
 
 end.

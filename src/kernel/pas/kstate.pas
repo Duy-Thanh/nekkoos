@@ -67,6 +67,9 @@ var
   kstate_PowerDaemonId: Cardinal = 0;
   { Thread id of the keyboard server (0 = none): the receiver of scancodes. }
   kstate_KbdDaemonId: Cardinal = 0;
+  { Thread id of the console server (0 = none): while set, text goes to its ring
+    instead of onto the screen. Cleared when that thread ends. }
+  kstate_ConsoleDaemonId: Cardinal = 0;
 
 { ── Scheduler state that non-scheduler modules need to observe ─────────────
 

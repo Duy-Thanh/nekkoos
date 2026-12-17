@@ -624,6 +624,13 @@ begin
         end;
       end;
 
+    { 117: the console server takes the text screen }
+    117:
+      if (caps and CAP_CONSOLE) = 0 then
+        Ctx_SetRet(ctx, 0)
+      else
+        Disp_ConsoleAttach(id, ctx);
+
     { 399: reset the text cursor }
     399:
       begin

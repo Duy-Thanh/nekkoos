@@ -57,6 +57,8 @@ procedure Power_Final(isShutdown: Boolean);
 begin
   Io_Cli;
   Hal_FreezeOtherCores;
+  { The console server cannot run any more: show the last line ourselves. }
+  Terminal_SetSink_Pas(nil, 0);
   Terminal_SetColor_Pas($00FFFF00);
   if isShutdown then
     Terminal_Print_Pas(W(#13#10'   [*] Powering off through the platform firmware.'#13#10))

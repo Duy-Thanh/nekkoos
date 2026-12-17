@@ -265,6 +265,7 @@ Không có vDSO, không có địa chỉ kernel trong app. Cổng I/O là `in`/`
 | 114 | ThreadSerial | (tid): số serial duy nhất của tiến trình trong ô thread (0 = không có). Id ô thread bị tái dùng, serial thì không; mọi bảng theo-client phải khoá theo (id, serial) |
 | 115 | Terminate | (tid): kết thúc một thread; cần `CAP_KILL` (chỉ `POWER.EXE`) |
 | 116 | GetForeground | thread foreground, hoặc toàn bit 1 |
+| 117 | ConsoleAttach | chỉ `CAP_CONSOLE` (`CONSOLE.EXE`): map vòng chữ vào người gọi, trả địa chỉ; kết quả 2 = vị trí con trỏ (x thấp, y cao). Từ lúc này kernel không vẽ chữ nữa |
 | 399 | ResetCursor |  |
 
 ### 4.3 Syscall dispatch flow
@@ -1055,3 +1056,13 @@ Cách phát hiện hiệu quả: **đối chiếu từng hàm với bản gốc,
 - `POWER.EXE` nhận diện idle task bằng `App_ThreadSerial(tid) = 0` (thread kernel không có serial), không so tên.
 - `mouse_app` tra `DSRV.EXE` muộn và kiểm tra lại serial, nên dsrv chạy sau vẫn nhận chuột. Test: `test/automation/mouse_test.py` (trong `make test`).
 - Quan sát một lần, chưa tái hiện: một lượt `make test` hỏng ở `extra_test` (shell page fault) khi `CLOCK.EXE` vừa thêm; chạy lại 26/26. Nếu gặp lại, giữ log.
+
+### 15.6 Console server (G5.5, 2026-12-17)
+
+- `CONSOLE.EXE` (`CAP_FRAMEBUFFER|CAP_BIGMEM|CAP_CONSOLE`, tuỳ chọn) giữ màn hình chữ: font (`termfont.pas`, dùng chung với terminal của kernel), con trỏ, xuống dòng, cuộn, xoá.
+- Kernel vẫn vẽ chữ lúc boot. Khi server gọi syscall 117, `terminal.pas` ngừng vẽ và ghi từng ký tự (kèm màu của thread) vào một vòng chia sẻ: 1 trang header (tail do server ghi, head do kernel ghi, số mục bị bỏ, cờ đánh thức) + 64 trang mục 8 byte. Bản sao serial vẫn do kernel làm ngay tại chỗ nên test đọc serial không đổi.
+- Vòng đầy thì kernel **bỏ** ký tự và đếm (`header[2]`); không chặn được vì có thể đang giữ khoá/tắt ngắt. Đánh thức server bằng IPC type $B401 (người gửi 0), gửi ở mỗi lần nhả khoá màn hình và trong idle loop (`Con_FlushWake`).
+- Server chết (`TerminateTask`) thì kernel lấy lại màn hình và xoá nó; `Power_Final` cũng lấy lại màn hình để in dòng cuối. `POWER.EXE` không dừng `CONSOLE.EXE` khi tắt máy.
+- Syscall 52 (redirect) bị từ chối khi server đang giữ màn hình; không app nào dùng nó.
+- Panic/exception của kernel chỉ ghi serial (như trước). ARM64: `terminal.pas` chỉ có hàm rỗng cho `Terminal_SetSink_Pas`/`TakeWake`, chưa có server (G6).
+- Test: `test/automation/console_test.py` (kernel báo bàn giao, chữ hiện trên màn hình, `clear` làm trống).

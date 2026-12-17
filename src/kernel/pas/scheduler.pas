@@ -1076,6 +1076,13 @@ begin
     Terminal_SetColor_Pas($00FFFFFF);
   end;
 
+  { The console server is gone: draw the text ourselves again. }
+  if (kstate_ConsoleDaemonId <> 0) and (Cardinal(id) = kstate_ConsoleDaemonId) then
+  begin
+    kstate_ConsoleDaemonId := 0;
+    Terminal_SetSink_Pas(nil, 0);
+  end;
+
   s.Threads[id].UID := 9999;
   s.Threads[id].GID := 9999;
   Hal_ClearIoPorts(id);

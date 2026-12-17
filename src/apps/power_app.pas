@@ -50,7 +50,7 @@ type
 
 var
   Info: array[0..63] of Byte;
-  SelfId, AcpiId, AtaId: LongInt;
+  SelfId, AcpiId, AtaId, ConsoleId: LongInt;
 
 { Fills Info; False past the last thread slot. }
 function Query(tid: LongInt): Boolean;
@@ -68,6 +68,7 @@ begin
   { Only real processes have a serial; the kernel's own threads (the boot
     thread, the idle tasks) have none and are not ours to stop. }
   Ordinary := Alive(tid) and (tid <> SelfId) and (tid <> AcpiId) and (tid <> AtaId)
+              and (tid <> ConsoleId)   { it must outlive the others to show their goodbyes }
               and (App_ThreadSerial(Cardinal(tid)) <> 0);
 end;
 
@@ -110,6 +111,7 @@ begin
 
   SelfId := App_GetPIDByName(W('POWER.EXE'));
   AcpiId := App_GetPIDByName(W('ACPI.EXE'));
+  ConsoleId := App_GetPIDByName(W('CONSOLE.EXE'));
   AtaId  := App_GetPIDByName(W('ATA.EXE'));
 
   { 1. Ask everyone else to leave. }

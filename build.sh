@@ -76,7 +76,7 @@ nasm -f bin src/arch/x86_64/smp_x86.asm -o smp.bin
 # Kernel.exe is a static-PIE ELF64, pure Pascal + NASM, linked by ld.lld alone. The
 # boot loader copies its PT_LOAD segments to a random base and applies the
 # R_X86_64_RELATIVE entries (KASLR), then calls the ELF entry point (KernelMain).
-KERNEL_OBJS="build/kernel/boot_bundle.o build/kernel/libc.o build/kernel/prng.o build/kernel/kerncrypto.o build/kernel/pmm.o build/kernel/heap.o build/kernel/strandscheduler.o build/kernel/ipc.o build/kernel/terminal.o build/kernel/arch_interface.o build/kernel/interrupt_impl.o build/kernel/timer_impl.o build/kernel/platform_impl.o build/kernel/rtc.o build/kernel/fat16.o build/kernel/fpc_runtime.o build/kernel/elf_loader.o build/kernel/program_loader.o build/kernel/syscall_security.o build/kernel/memmap_scan.o build/kernel/scheduler_dispatch.o build/kernel/proc_syscalls.o build/kernel/spinlock.o build/kernel/syscall_core.o build/kernel/syscall_dispatch.o build/kernel/kernel_main.o build/kernel/kernel_core.o build/kernel/scheduler.o build/kernel/ipc_kernel.o build/kernel/power.o build/kernel/console.o build/kernel/input_drv.o build/kernel/scancode.o build/kernel/pci.o build/kernel/kstring.o build/kernel/kstate.o build/kernel/io.o build/kernel/serial.o build/kernel/gdt.o build/kernel/idt.o build/kernel/vmm.o build/kernel/pic.o build/kernel/pit.o build/kernel/apic.o build/kernel/ioapic.o build/kernel/platform_bootstrap.o build/kernel/interrupt_handlers.o build/kernel/smp.o build/kernel/arch_hal.o build/kernel/syscall_impl.o build/kernel/hardware_checks.o"
+KERNEL_OBJS="build/kernel/boot_bundle.o build/kernel/libc.o build/kernel/prng.o build/kernel/kerncrypto.o build/kernel/pmm.o build/kernel/heap.o build/kernel/strandscheduler.o build/kernel/ipc.o build/kernel/termfont.o build/kernel/terminal.o build/kernel/arch_interface.o build/kernel/interrupt_impl.o build/kernel/timer_impl.o build/kernel/platform_impl.o build/kernel/rtc.o build/kernel/fat16.o build/kernel/fpc_runtime.o build/kernel/elf_loader.o build/kernel/program_loader.o build/kernel/syscall_security.o build/kernel/memmap_scan.o build/kernel/scheduler_dispatch.o build/kernel/proc_syscalls.o build/kernel/spinlock.o build/kernel/syscall_core.o build/kernel/syscall_dispatch.o build/kernel/kernel_main.o build/kernel/kernel_core.o build/kernel/scheduler.o build/kernel/ipc_kernel.o build/kernel/power.o build/kernel/console.o build/kernel/input_drv.o build/kernel/scancode.o build/kernel/pci.o build/kernel/kstring.o build/kernel/kstate.o build/kernel/io.o build/kernel/serial.o build/kernel/gdt.o build/kernel/idt.o build/kernel/vmm.o build/kernel/pic.o build/kernel/pit.o build/kernel/apic.o build/kernel/ioapic.o build/kernel/platform_bootstrap.o build/kernel/interrupt_handlers.o build/kernel/smp.o build/kernel/arch_hal.o build/kernel/syscall_impl.o build/kernel/hardware_checks.o"
 "$LD_ELF" -static -pie --no-dynamic-linker -nostdlib --build-id=none -e KernelMain \
     -z max-page-size=4096 -z separate-loadable-segments -z norelro -z noexecstack \
     --image-base=0 -o Kernel.exe build/kernel/Hardware.o $KERNEL_OBJS
@@ -111,6 +111,7 @@ link_app() {
         --gc-sections -s -o "$out" build/user/crt0.o "$@"
 }
 link_app Auth.exe   build/user/auth_app.o    build/user/app_api.o build/user/fs_client.o build/user/libc.o build/user/kstring.o build/user/kerncrypto.o
+link_app Console.exe build/user/console_app.o build/user/app_api.o build/user/termfont.o
 link_app Kbd.exe    build/user/kbd_app.o     build/user/app_api.o build/user/scancode.o
 link_app Power.exe  build/user/power_app.o   build/user/app_api.o build/user/kstring.o
 link_app Clock.exe  build/user/clock_app.o   build/user/app_api.o build/user/kstring.o
@@ -148,7 +149,7 @@ fi
 # Boot bundle: the first servers, loaded into RAM by the boot loader. Its SHA-256
 # is patched into Kernel.exe, so this must happen before the kernel is signed.
 python3 scripts/make_bundle.py BUNDLE.BIN Kernel.exe \
-    ACPI.EXE=acpi.exe KBD.EXE=Kbd.exe POWER.EXE=Power.exe CLOCK.EXE=Clock.exe PCI.EXE=Pci.exe AUTH.EXE=Auth.exe ATA.EXE=ATA.exe FAT16.EXE=FAT16.exe MOUSE.EXE=Mouse.exe SYSLOGON.EXE=SysLogon.exe SMP.BIN=smp.bin
+    ACPI.EXE=acpi.exe KBD.EXE=Kbd.exe POWER.EXE=Power.exe CLOCK.EXE=Clock.exe CONSOLE.EXE=Console.exe PCI.EXE=Pci.exe AUTH.EXE=Auth.exe ATA.EXE=ATA.exe FAT16.EXE=FAT16.exe MOUSE.EXE=Mouse.exe SYSLOGON.EXE=SysLogon.exe SMP.BIN=smp.bin
 
 # Generate RSA-2048 keys and sign Kernel
 echo "[*] Generating RSA-2048 Keys and Signing Kernel..."
