@@ -110,7 +110,7 @@ link_app() {
         -z separate-loadable-segments -z norelro -z noexecstack \
         --gc-sections -s -o "$out" build/user/crt0.o "$@"
 }
-link_app Auth.exe   build/user/auth_app.o    build/user/app_api.o build/user/libc.o build/user/kstring.o build/user/kerncrypto.o
+link_app Auth.exe   build/user/auth_app.o    build/user/app_api.o build/user/fs_client.o build/user/libc.o build/user/kstring.o build/user/kerncrypto.o
 link_app Mouse.exe   build/user/mouse_app.o   build/user/app_api.o
 link_app Shell.exe   build/user/shell_app.o   build/user/app_api.o build/user/fs_client.o build/user/libc.o build/user/kstring.o
 # kerncrypto replaces Login.cs's SHA256 shim: login_app calls

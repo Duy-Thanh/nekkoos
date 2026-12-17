@@ -247,7 +247,7 @@ Không có vDSO, không có địa chỉ kernel trong app. Cổng I/O là `in`/`
 | 96 | GetUptime | giây theo đồng hồ (`Hal_WallClockSeconds`) |
 | 97 | Sleep | ms |
 | 98 | Yield |  |
-| 99 | GetSharedMem |  |
+| 99 | GetSharedMem | cửa sổ ATA↔FAT16 (đệm sector thô); cần `CAP_ATA_RAW` hoặc `CAP_DMA`. Client của FAT16 KHÔNG dùng nó: mỗi client có cửa sổ riêng (`Fs_Window` trong `fs_client.pas`, giao thức `FS_OPEN_REQ` 64) |
 | 100 | WaitIPC |  |
 | 101 | CreateSharedBuffer | kết quả 2 = địa chỉ bên đích |
 | 102 | AllocDma | root; kết quả 2 = địa chỉ vật lý |
@@ -262,6 +262,7 @@ Không có vDSO, không có địa chỉ kernel trong app. Cổng I/O là `in`/`
 | 111 | Logout | kết thúc phiên, hiện lại màn hình đăng nhập |
 | 112 | Elevate | (tid): nâng thread lên root; chỉ thread có `CAP_AUTHORITY` (AUTH.EXE) |
 | 113 | Unelevate | (uid, gid, caps): trả quyền; chỉ thread đang bị nâng |
+| 114 | ThreadSerial | (tid): số serial duy nhất của tiến trình trong ô thread (0 = không có). Id ô thread bị tái dùng, serial thì không; mọi bảng theo-client phải khoá theo (id, serial) |
 | 399 | ResetCursor |  |
 
 ### 4.3 Syscall dispatch flow
@@ -1031,3 +1032,10 @@ Cách phát hiện hiệu quả: **đối chiếu từng hàm với bản gốc,
 - ✅ `libc.MsToTicks` và builtin `uptime` đã đổi sang 250 Hz (sửa 2026-10-26)
 - `Pit_MsToTicks` mới là bản đúng; `power.pas` giữ nguyên các hằng tick cũ (5000/1000/3000 tick)
 - `IsValidUserPtr_Pas(…, totalPages)`: một số caller C# cũ truyền số **byte** (nới lỏng giới hạn gấp 4096 lần); bản Pascal luôn truyền số trang
+
+### 15.4 Client của daemon FAT16 (2026-12-17)
+
+- Mỗi client có **cửa sổ riêng 4 trang** chia sẻ với FAT16 (tạo bằng syscall 101 khi client gửi `FS_OPEN_REQ`) và **thư mục làm việc riêng**.
+  Bảng client của daemon khoá theo (thread id, serial); client đã chết bị dọn khi bảng đầy hoặc khi id đó gửi lại. Bảng đầy toàn client sống thì
+  `FS_OPEN_REQ` trả 0 (không đuổi client đang sống). Mọi unit dùng FAT16 lấy cửa sổ bằng `Fs_Window`, không gọi `App_GetSharedMem`.
+- `TThread` nay dài 672 byte (thêm `Serial` ở cuối, cộng một ô đệm để giữ bội số 16 cho FXSAVE); `THREAD_SIZE` trong `fpc_runtime.pas` phải khớp.

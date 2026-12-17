@@ -6,6 +6,7 @@ may bypass memory protection or port grants) and runs isotest.exe once per case.
 """
 
 import os
+import re
 import subprocess
 import sys
 
@@ -20,6 +21,7 @@ CASES = [
     ("g", "guard page faults", True),
     ("p", "syscall refuses a buffer that runs off a mapping", False),
     ("c", "root without the capability cannot map MMIO", "cap"),
+    ("d", "no disk rights: the disk daemons' window is refused", "disk"),
 ]
 
 
@@ -32,7 +34,9 @@ def run_case(res, key, name, fatal):
     st.type_text(key)
     st.wait_quiet(timeout=15, quiet_for=2)
     out = st.tail_since_bytes(offset).replace("\r", "")
-    if fatal == "cap":
+    if fatal == "disk":
+        refused = "OK disk window refused" in out
+    elif fatal == "cap":
         refused = "capability dropped" in out
     else:
         refused = "IN RING 3" in out if fatal else "OK range refused" in out
@@ -61,6 +65,27 @@ def run_rpc_case(res):
                    "" if needle in out and "BAD" not in out else repr(out[-200:]))
 
 
+def run_serial_case(res):
+    """Two processes in (usually) the same thread slot never share a serial."""
+    serials = []
+    for _ in range(2):
+        offset = st.serial_size()
+        st.type_text("run isotest.exe\n")
+        if not st.wait_for(r"isotest ready", timeout=20, window=200):
+            res.record("process serial", False, "isotest.exe did not start")
+            return
+        st.type_text("s")
+        st.wait_quiet(timeout=15, quiet_for=2)
+        out = st.tail_since_bytes(offset).replace("\r", "")
+        m = re.search(r"isotest: serial=([0-9A-F]{16})", out)
+        serials.append(m.group(1) if m else None)
+        if "BAD" in out:
+            res.record("process serial", False, repr(out[-200:]))
+            return
+    ok = all(serials) and serials[0] != serials[1] and int(serials[0], 16) != 0
+    res.record("a later process in the same slot gets a new serial", ok, repr(serials))
+
+
 def main():
     print("=" * 60)
     print(" NekkoOS isolation test")
@@ -83,6 +108,7 @@ def main():
         for case in CASES:
             run_case(res, *case)
         run_rpc_case(res)
+        run_serial_case(res)
         ok, out = st.run_cmd("uname", quiet_for=1.5)
         res.record("system still works afterwards", "NekkoOS Microkernel" in out)
     finally:

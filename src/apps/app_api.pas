@@ -67,6 +67,9 @@ procedure App_Logout;
 function  App_GetThreadUID(targetTid: Cardinal): Cardinal;
 procedure App_SetUID(uid: Cardinal);
 function  App_GetUID: Cardinal;
+{ Unique per process; 0 when the thread slot holds none. A slot id alone can
+  be reused by a later process. Slot 114. }
+function  App_ThreadSerial(tid: Cardinal): QWord;
 function  App_GetGID: Cardinal;
 procedure App_Yield;
 procedure App_WaitIPC;
@@ -321,6 +324,9 @@ begin Sys(98, 0, 0, 0, 0); end;
 
 procedure App_WaitIPC;
 begin Sys(100, 0, 0, 0, 0); end;
+
+function App_ThreadSerial(tid: Cardinal): QWord;
+begin App_ThreadSerial := Sys(114, tid, 0, 0, 0); end;
 
 function App_GetGID: Cardinal;
 begin App_GetGID := Cardinal(Sys(92, $FFFFFFFF, 0, 0, 0)); end;

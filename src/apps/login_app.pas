@@ -432,7 +432,7 @@ begin
 
   EchoBuf[1] := 0;
 
-  SharedMem := Pointer(App_GetSharedMem);
+  SharedMem := Fs_Window;
 
   pid := App_GetPIDByName(W('FAT16.EXE'));
   if pid = -1 then

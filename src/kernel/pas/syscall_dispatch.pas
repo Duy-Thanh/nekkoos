@@ -545,8 +545,24 @@ begin
         switched := True;
       end;
 
-    { 99: global shared memory window }
-    99: Ctx_SetRet(ctx, Disp_GlobalSharedMemory(id));
+    { 99: the window shared by the FAT16 and ATA daemons (sector staging).
+      Anything else would let any program read raw disk sectors. }
+    99:
+      if (caps and (CAP_ATA_RAW or CAP_DMA)) <> 0 then
+        Ctx_SetRet(ctx, Disp_GlobalSharedMemory(id))
+      else
+        Ctx_SetRet(ctx, 0);
+
+    { 114: serial number of the process in a thread slot (0 = none). A slot id
+      is reused; the serial is not, so (id, serial) names one process. }
+    114:
+      begin
+        pidArg := Ctx_GetArg(ctx, 1);
+        if Cardinal(pidArg) < Cardinal(Sched_GetThreadCount) then
+          Ctx_SetRet(ctx, Sched_GetThreadSerial(Integer(Cardinal(pidArg))))
+        else
+          Ctx_SetRet(ctx, 0);
+      end;
 
     { 100: wait for an IPC message (sleeps two ticks if none) }
     100:

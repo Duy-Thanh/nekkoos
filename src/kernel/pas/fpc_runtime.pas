@@ -86,7 +86,7 @@ const
     THREAD STRUCT OFFSETS (Pack=1, from Thread.cs)
     Used by scheduler_dispatch.pas for VRuntime-based thread selection.
     ======================================================================== }
-  THREAD_SIZE: Cardinal = 656;
+  THREAD_SIZE: Cardinal = 672;
   THREAD_ACTIVE_OFFSET: Cardinal = 8;
   THREAD_ISJAILED_OFFSET: Cardinal = 9;
   THREAD_ISPANTOMDEAD_OFFSET: Cardinal = 10;
