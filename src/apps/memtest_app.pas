@@ -43,6 +43,7 @@ begin
   ok := ok and (App_FreeMem(block + 1, 1) = 0);    { unaligned: refused }
   ok := ok and (App_FreeMem(0, 1) = 0);            { null page: refused }
   ok := ok and (App_FreeMem(block, 100000) = 0);   { absurd length: refused }
+  ok := ok and (App_FreeMem(QWord($400000001000), 1) = 0);  { the program's own code: refused }
   if ok then App_Print(W('memtest: AllocMem/FreeMem OK'#10))
   else App_Print(W('memtest: AllocMem/FreeMem FAILED'#10));
   App_Exit;

@@ -228,8 +228,11 @@ begin
 
   irq := Sched_AcquireSchedLockSafe;
   space := Sched_GetThreadAddrSpaceRaw(threadId);
+  { Only what AllocMem and friends handed out: never the program image, its
+    stack or anything else below the heap. }
   if (not Hal_AddressSpaceValid(space)) or (space <> Hal_CurrentAddressSpace) or
-     (va + pages * PAGE > Hal_UserVaMax) then
+     (va < Sched_GetThreadHeapStart(threadId)) or
+     (va + pages * PAGE > Sched_GetThreadHeapBase(threadId)) then
   begin
     Sched_ReleaseSchedLockSafe(irq);
     Exit;
@@ -490,11 +493,19 @@ var
   myVAddr, targetVAddr, targetPml4, myPml4, physAddr, currentPml4, p: QWord;
 begin
   Disp_SharedMemoryPipeline := 0;
-  if (targetPid < 0) or (targetPid >= Sched_GetThreadCount) or
-     (Sched_GetThreadActive(targetPid) = 0) then Exit;
+  if (targetPid < 0) or (targetPid >= Sched_GetThreadCount) then Exit;
   if (numPages = 0) or (numPages > 4096) then Exit;
 
   irq := Sched_AcquireSchedLockSafe;
+
+  { Look at the target only under the lock: a thread that ends takes its
+    address space down right after it stops being active, and mapping into a
+    space that is being freed writes into frames that may belong to others. }
+  if (Sched_GetThreadActive(targetPid) = 0) or (Sched_GetThreadActive(targetPid) = 4) then
+  begin
+    Sched_ReleaseSchedLockSafe(irq);
+    Exit;
+  end;
 
   myVAddr := Sched_GetThreadHeapBase(callerId);
   targetVAddr := Sched_GetThreadHeapBase(targetPid);

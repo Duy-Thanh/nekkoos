@@ -79,6 +79,14 @@ function Pmm_RefPage(ptr: Pointer): Boolean;
 { Current owner count (0 for a free or reserved page); for tests and checks. }
 function Pmm_RefCount(ptr: Pointer): Byte;
 
+{ Debug checks (PMM_DEBUG in pmm.pas). When on, a frame that goes back to the
+  allocator is filled with $DE and checked again when it is handed out, so a
+  write through a stale mapping or pointer is reported; the audit in vmm.pas
+  also uses Pmm_FrameIsFree to find mappings of frames nobody owns. }
+function Pmm_DebugOn: Boolean;
+{ True when the frame is in the free pool (not allocated, not reserved). }
+function Pmm_FrameIsFree(ptr: Pointer): Boolean;
+
 implementation
 
 uses spinlock, libc, kstring, terminal;
@@ -92,6 +100,15 @@ var
   { One byte per page: number of owners (0 = free or reserved). Lives right
     after the bitmap. }
   Refs: PByte = nil;
+  { One byte per page after the counts: 1 while a freed frame holds the debug
+    poison pattern, so the next allocation can verify it. }
+  Poison: PByte = nil;
+
+const
+  { Turn the frame poisoning and mapping audits off by setting this False.
+    They cost a 4 KiB fill per freed frame and a compare per allocation. }
+  PMM_DEBUG = True;
+  POISON_BYTE = $DE;
 
 procedure PMM_SetState(aBitmap: PByte; aTotalPages: QWord; aBitmapSize: QWord; aFreePages: QWord); cdecl;
 begin
@@ -340,6 +357,42 @@ var
     (KernelMain resets it before any other subsystem runs). }
   PmmLock: Cardinal = 0;
 
+{ A freshly allocated frame must still hold the poison it was freed with. The
+  caller owns the frame, so nobody else touches it while we look. }
+procedure CheckPoison(index: QWord);
+var
+  i: QWord;
+  p: PByte;
+begin
+  if (not PMM_DEBUG) or (Poison = nil) or (Poison[index] = 0) then Exit;
+  Poison[index] := 0;
+  p := PByte(index * 4096);
+  for i := 0 to 4095 do
+    if p[i] <> POISON_BYTE then
+    begin
+      Terminal_SetColor_Pas($00FF0000);
+      Terminal_Print_Pas(W('[!] PMM: a freed frame was written to: frame '));
+      Terminal_PrintHex_Pas(index * 4096);
+      Terminal_Print_Pas(W(' offset '));
+      Terminal_PrintHex_Pas(i);
+      Terminal_Print_Pas(W(#13#10));
+      Exit;
+    end;
+end;
+
+function Pmm_DebugOn: Boolean;
+begin
+  Pmm_DebugOn := PMM_DEBUG and (Poison <> nil);
+end;
+
+function Pmm_FrameIsFree(ptr: Pointer): Boolean;
+var
+  index: QWord;
+begin
+  index := QWord(ptr) div 4096;
+  Pmm_FrameIsFree := (index < TotalPages) and (PMM_TestBit(index) = 0);
+end;
+
 function Pmm_AllocatePage: Pointer;
 var
   irq: Byte;
@@ -356,6 +409,7 @@ begin
     Exit;
   end;
 
+  CheckPoison(index);
   Pmm_AllocatePage := Pointer(index * 4096);
   { Zero outside the lock: a 4 KiB memset must not hold the allocator. }
   MemSet(Pmm_AllocatePage, 0, 4096);
@@ -380,6 +434,7 @@ begin
     Exit;
   end;
 
+  CheckPoison(index);
   Pmm_AllocatePageBelow4GB := Pointer(index * 4096);
   MemSet(Pmm_AllocatePageBelow4GB, 0, 4096);
 end;
@@ -416,6 +471,7 @@ begin
     Exit;
   end;
 
+  for remaining := 0 to count - 1 do CheckPoison(index + remaining);
   result_ := Pointer(index * 4096);
 
   { Zero in bounded chunks: (count * 4096) can exceed 32 bits on very large
@@ -461,6 +517,13 @@ begin
     else if Refs[index] = 1 then
     begin
       Refs[index] := 0;
+      { Poison before the frame becomes allocatable: after the bitmap bit is
+        cleared another core could already own it. }
+      if PMM_DEBUG and (Poison <> nil) and (index > 9) then
+      begin
+        MemSet(Pointer(index * 4096), POISON_BYTE, 4096);
+        Poison[index] := 1;
+      end;
       PMM_FreePageByIndex(index);
     end
     else if PMM_TestBit(index) = 0 then
@@ -545,14 +608,15 @@ begin
   bitmapPtr := PByte(largestFreeStart);
   { The reference counts follow the bitmap: one byte per page, 8-aligned. }
   refsOffset := (bitmapBytes + 7) and not QWord(7);
-  if largestFreeStart + refsOffset + totalPg > maxPhysicalAddress then Exit;
-  for i := 0 to totalPg - 1 do PByte(largestFreeStart + refsOffset)[i] := 0;
+  if largestFreeStart + refsOffset + 2 * totalPg > maxPhysicalAddress then Exit;
+  for i := 0 to 2 * totalPg - 1 do PByte(largestFreeStart + refsOffset)[i] := 0;
 
   { Everything starts as used; free regions are cleared below. }
   for i := 0 to bitmapBytes - 1 do bitmapPtr[i] := $FF;
 
   PMM_SetState(bitmapPtr, totalPg, bitmapBytes, 0);
   Refs := PByte(largestFreeStart + refsOffset);
+  Poison := PByte(largestFreeStart + refsOffset + totalPg);
 
   freePg := 0;
   for i := 0 to numEntries - 1 do
@@ -575,7 +639,7 @@ begin
   end;
 
   { The bitmap itself occupies pages inside the region it describes. }
-  bitmapPages := (refsOffset + totalPg + 4095) div 4096;     { bitmap + counts }
+  bitmapPages := (refsOffset + 2 * totalPg + 4095) div 4096;   { bitmap + counts + poison flags }
   bitmapStartPage := largestFreeStart div 4096;
   for i := 0 to bitmapPages - 1 do
     if bitmapStartPage + i < totalPg then

@@ -169,6 +169,7 @@ procedure Sched_SetThreadRsp(index: Integer; v: QWord);
 function Sched_GetThreadKernelStackTop(index: Integer): QWord;
 procedure Sched_SetThreadKernelStackTop(index: Integer; v: QWord);
 function Sched_GetThreadHeapBase(index: Integer): QWord;
+function Sched_GetThreadHeapStart(index: Integer): QWord;
 procedure Sched_SetThreadHeapBase(index: Integer; v: QWord);
 function Sched_GetThreadName(index: Integer): PByte;
 function Sched_GetThreadCpuTicks(index: Integer): QWord;
@@ -244,7 +245,7 @@ type
       never is. 0 = no live process. The second field keeps the record a
       multiple of 16 bytes, which FXSAVE needs for FpuState of every slot. }
     Serial:         QWord;
-    Padding4:       QWord;
+    HeapStart:      QWord;   { first address AllocMem/MapPhys/... can hand out; FreeMem may only touch [HeapStart, AppHeapBase) }
   end;
   PThread = ^TThread;
 
@@ -635,13 +636,70 @@ end;
 
 { ── Context switch ──────────────────────────────────────────────────────── }
 
+{ Debug trace of the last context switches, and an alarm when a saved or
+  restored stack pointer is not inside the kernel stack of the thread it is
+  filed under. That is what a context saved into the wrong slot looks like. }
+const
+  TRACE_LEN = 32;
+
+var
+  TraceCore:  array[0..TRACE_LEN - 1] of Integer;
+  TraceFrom:  array[0..TRACE_LEN - 1] of Integer;
+  TraceTo:    array[0..TRACE_LEN - 1] of Integer;
+  TraceSaved: array[0..TRACE_LEN - 1] of QWord;
+  TraceNext:  array[0..TRACE_LEN - 1] of QWord;
+  TraceHead:  Integer = 0;
+  AlarmCount: Integer = 0;
+
+procedure TraceSwitch(core: Cardinal; fromId, toId: Integer; saved, nextRsp: QWord);
+begin
+  TraceCore[TraceHead] := Integer(core);
+  TraceFrom[TraceHead] := fromId;
+  TraceTo[TraceHead] := toId;
+  TraceSaved[TraceHead] := saved;
+  TraceNext[TraceHead] := nextRsp;
+  TraceHead := (TraceHead + 1) mod TRACE_LEN;
+end;
+
+function StackOk(var t: TThread; rsp: QWord): Boolean;
+begin
+  StackOk := (t.KernelStackTop = 0) or (t.Priority = SCHED_IDLE_PRIORITY) or
+    ((rsp <= t.KernelStackTop) and (rsp > t.KernelStackTop - QWord(SCHED_STACK_PAGES) * 4096));
+end;
+
+procedure StackAlarm(what: PWord; core: Cardinal; id: Integer; rsp, top: QWord);
+var
+  k, n: Integer;
+begin
+  if AlarmCount >= 2 then Exit;
+  Inc(AlarmCount);
+  Terminal_SetColor_Pas($00FF0000);
+  Terminal_Print_Pas(W('[!] SCHED ALARM: '));
+  Terminal_Print_Pas(what);
+  Terminal_Print_Pas(W(' core '));  Terminal_PrintDec_Pas(core);
+  Terminal_Print_Pas(W(' thread ')); Terminal_PrintDec_Pas(QWord(id));
+  Terminal_Print_Pas(W(' rsp '));   Terminal_PrintHex_Pas(rsp);
+  Terminal_Print_Pas(W(' stack top ')); Terminal_PrintHex_Pas(top);
+  Terminal_Print_Pas(W(#13#10'    last switches (core: from -> to, saved, next):'#13#10));
+  for k := 0 to TRACE_LEN - 1 do
+  begin
+    n := (TraceHead + k) mod TRACE_LEN;
+    Terminal_Print_Pas(W('    ')); Terminal_PrintDec_Pas(QWord(TraceCore[n]));
+    Terminal_Print_Pas(W(': ')); Terminal_PrintDec_Pas(QWord(TraceFrom[n]));
+    Terminal_Print_Pas(W(' -> ')); Terminal_PrintDec_Pas(QWord(TraceTo[n]));
+    Terminal_Print_Pas(W('  ')); Terminal_PrintHex_Pas(TraceSaved[n]);
+    Terminal_Print_Pas(W('  ')); Terminal_PrintHex_Pas(TraceNext[n]);
+    Terminal_Print_Pas(W(#13#10));
+  end;
+end;
+
 function SwitchTask(var s: TSchedState; currentRsp: QWord): QWord;
 var
   coreId:       Cardinal;
   current:      Integer;
   zombieId:     Integer;
   bestId:       Integer;
-  i:            Integer;
+  i, j:         Integer;
   wokeAny:      Byte;
   zombiePml4:   QWord;
   weight:       QWord;
@@ -700,6 +758,13 @@ begin
         Arch_UnlockScheduler;
         Hal_DestroyAddressSpace(zombiePml4);
         Arch_LockScheduler;
+        { Debug: the space just torn down must not leave a live process
+          mapping a frame that is now free. }
+        if Hal_DebugChecks then
+          for j := 1 to s.ThreadCount - 1 do
+            if (s.Threads[j].Active in [1, 2, 3]) and (s.Threads[j].AddrSpace <> 0) and
+               (s.Threads[j].AddrSpace <> KernelRoot) then
+              Hal_DebugAuditSpace(s.Threads[j].AddrSpace, Cardinal(j));
       end;
     end;
   end;
@@ -729,6 +794,9 @@ begin
           Inc(s.Threads[current].VRuntime, weight);
         end;
       end;
+      if not StackOk(s.Threads[current], currentRsp) then
+        StackAlarm(W('saved context outside the thread stack:'), coreId, current,
+          currentRsp, s.Threads[current].KernelStackTop);
       s.Threads[current].Rsp := currentRsp;
     end;
   end;
@@ -756,6 +824,10 @@ begin
 
   nextRsp    := s.Threads[bestId].Rsp;
   nextKStack := s.Threads[bestId].KernelStackTop;
+  if not StackOk(s.Threads[bestId], nextRsp) then
+    StackAlarm(W('restoring a context outside the thread stack:'), coreId, bestId,
+      nextRsp, nextKStack);
+  TraceSwitch(coreId, current, bestId, currentRsp, nextRsp);
   nextPml4   := s.Threads[bestId].AddrSpace;
 
   { The ring-0 entry stack must follow the thread we are switching to. }
@@ -981,6 +1053,7 @@ begin
 
   s.Threads[id].AppHeapBase :=
     PRNG_Next_Range($0000700000000000, $0000780000000000) and (not QWord($FFF));
+  s.Threads[id].HeapStart := s.Threads[id].AppHeapBase;
 
   if forceRoot then
   begin
@@ -1398,6 +1471,12 @@ function Sched_GetThreadHeapBase(index: Integer): QWord;
 var t: PThread;
 begin
   if ThreadAt(index, t) then Result := t^.AppHeapBase else Result := 0;
+end;
+
+function Sched_GetThreadHeapStart(index: Integer): QWord;
+var t: PThread;
+begin
+  if ThreadAt(index, t) then Result := t^.HeapStart else Result := 0;
 end;
 
 procedure Sched_SetThreadHeapBase(index: Integer; v: QWord);

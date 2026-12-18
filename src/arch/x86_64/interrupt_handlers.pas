@@ -34,7 +34,7 @@ interface
 implementation
 
 uses arch_interface, io, kstring, terminal, console, serial, vmm, apic, pic,
-  scheduler, ipc_kernel, input_drv, kstate, power;
+  scheduler, ipc_kernel, input_drv, kstate, power, pmm;
 
 { Register frame pushed by the ISR stubs, as byte offsets from the saved RSP.
   The layout is the one ContextLayout.cs described: 15 GPRs, an error code
@@ -285,7 +285,7 @@ end;
 function PageFaultHandler(currentRsp: QWord): QWord; cdecl; public name 'PageFaultHandler';
 var
   frame: PQWord;
-  faultAddr, cs: QWord;
+  faultAddr, cs, w4, w3, w2, w1: QWord;
 begin
   if StackPointerBad(currentRsp) then
   begin
@@ -316,6 +316,28 @@ begin
     SerialLabel('   CR3: ', Vmm_ReadCr3);
     SerialLabel('   TID: ', QWord(Sched_GetCurrentThreadId));
     SerialLabel('   AS : ', Sched_GetThreadAddrSpaceRaw(Sched_GetCurrentThreadId));
+    Serial_WriteString(W(#13#10));
+    { The table entries on the way to the faulting address, as the CPU saw them
+      (CR3) and as the thread's record says (AS), and what the frame is. }
+    Vmm_Walk(Vmm_ReadCr3 and QWord($000FFFFFFFFFF000), faultAddr, w4, w3, w2, w1);
+    SerialLabel('   WALK(CR3) L4: ', w4); SerialLabel(' L3: ', w3);
+    SerialLabel(' L2: ', w2); SerialLabel(' L1: ', w1);
+    Serial_WriteString(W(#13#10));
+    Vmm_Walk(Sched_GetThreadAddrSpaceRaw(Sched_GetCurrentThreadId), faultAddr, w4, w3, w2, w1);
+    SerialLabel('   WALK(AS)  L4: ', w4); SerialLabel(' L3: ', w3);
+    SerialLabel(' L2: ', w2); SerialLabel(' L1: ', w1);
+    Serial_WriteString(W(#13#10));
+    if (w1 and 1) <> 0 then
+    begin
+      SerialLabel('   frame refs: ', Pmm_RefCount(Pointer(w1 and QWord($000FFFFFFFFFF000))));
+      if Pmm_FrameIsFree(Pointer(w1 and QWord($000FFFFFFFFFF000))) then
+        Serial_WriteString(W(' (FRAME IS FREE)'));
+      Serial_WriteString(W(#13#10));
+    end;
+    if Pmm_DebugOn then
+      SerialLabel('   audit violations: ',
+        Vmm_AuditSpace(Sched_GetThreadAddrSpaceRaw(Sched_GetCurrentThreadId),
+          Cardinal(Sched_GetCurrentThreadId)));
     Serial_WriteString(W(#13#10));
     PageFaultHandler := KillCurrentRing3(currentRsp, False);
     Exit;
