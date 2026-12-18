@@ -597,6 +597,7 @@ begin
   Terminal_Print_Pas(W('[+] Console server took over the screen.'#13#10));
   kstate_ConsoleDaemonId := Cardinal(callerId);
   Terminal_SetSink_Pas(Pointer(gConRing), (CON_RING_PAGES - 1) * 512);
+  Con_ReleaseShadowBuffer;
   Con_ScreenLockRelease(irq);
 
   Ctx_SetRet(ctx, va);

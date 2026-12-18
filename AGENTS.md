@@ -1055,7 +1055,8 @@ Cách phát hiện hiệu quả: **đối chiếu từng hàm với bản gốc,
 - `CLOCK.EXE` (`CAP_IOPORT`, tuỳ chọn): đọc CMOS và in giờ (múi giờ `ZONE_HOURS` = 7) cho lệnh `date`.
 - `POWER.EXE` nhận diện idle task bằng `App_ThreadSerial(tid) = 0` (thread kernel không có serial), không so tên.
 - `mouse_app` tra `DSRV.EXE` muộn và kiểm tra lại serial, nên dsrv chạy sau vẫn nhận chuột. Test: `test/automation/mouse_test.py` (trong `make test`).
-- Quan sát một lần, chưa tái hiện: một lượt `make test` hỏng ở `extra_test` (shell page fault) khi `CLOCK.EXE` vừa thêm; chạy lại 26/26. Nếu gặp lại, giữ log.
+- **Lỗi có sẵn, ngẫu nhiên, chưa tìm ra nguyên nhân:** shell (Ring 3) thỉnh thoảng page fault với RIP = CR2 = một địa chỉ trong vùng mã của chính nó (đã thấy 2 lần: `0x400000002000` khi gõ ở extra_test, `0x4000000011CE` khi `write` trong smoke_test, RAX = ký tự vừa đọc). Không do `CLOCK.EXE` như đã ngờ lúc đầu. Tần suất khoảng 1/20 lần boot; 13 boot + 60 lần `write` liên tiếp không tái hiện. Handler page fault Ring 3 nay in thêm `ERR`, `CR3`, `TID`, `AS`: nếu `CR3` khác `AS` thì thread được nạp nhầm không gian địa chỉ (race của scheduler đa lõi), nếu bằng nhau thì trang mã bị mất map (nghi đếm tham chiếu PMM lệch). Gặp lại thì giữ log.
+- Khi viết script đo riêng: phải xoá `serial.log` trước mỗi lần chạy QEMU, nếu không `wait_for` khớp log cũ và script gõ phím trước khi boot xong.
 
 ### 15.6 Console server (G5.5, 2026-12-17)
 

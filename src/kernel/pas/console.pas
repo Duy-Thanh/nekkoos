@@ -45,6 +45,10 @@ procedure Con_ScreenLockRelease(irqWasEnabled: Boolean);
   release; callable on its own from the idle loop. }
 procedure Con_FlushWake;
 
+{ Give back the RAM copy of the screen made by Con_EnableShadowBuffer: once the
+  console server draws, nothing here reads it. Call with the screen lock held. }
+procedure Con_ReleaseShadowBuffer;
+
 procedure Con_SetColor(fg: Cardinal);
 procedure Con_Print(str: PWord);
 procedure Con_PrintHex(val: QWord);
@@ -85,6 +89,19 @@ begin
   Con_ScreenLockAcquire := (Arch_GetFlags and $200) <> 0;
   Io_Cli;
   Spinlock_Acquire_Pas(@gScreenLock);
+end;
+
+procedure Con_ReleaseShadowBuffer;
+var
+  bb: PCardinal;
+  numPages, p: QWord;
+begin
+  if gBackbuffer = nil then Exit;
+  bb := gBackbuffer;
+  gBackbuffer := nil;
+  Terminal_SetBackbuffer_Pas(nil);
+  numPages := (QWord(gScanLine) * QWord(gHeight) * 4 + 4095) div 4096;
+  for p := 0 to numPages - 1 do Pmm_FreePage(Pointer(QWord(bb) + p * 4096));
 end;
 
 procedure Con_FlushWake;

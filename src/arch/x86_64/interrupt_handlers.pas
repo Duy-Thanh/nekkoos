@@ -311,6 +311,12 @@ begin
   begin
     AnnounceKill(#13#10'[!] MPU: SEGMENTATION FAULT IN RING 3 APP! Terminated!'#13#10);
     PanicToSerial(W(' [EXCEPTION 0x0E] Ring 3 PAGE FAULT - App Killed'), frame, faultAddr);
+    { Which address space was loaded, and which one the thread believes it has. }
+    SerialLabel('   ERR: ', CtxAt(frame, CTX_ERROR));
+    SerialLabel('   CR3: ', Vmm_ReadCr3);
+    SerialLabel('   TID: ', QWord(Sched_GetCurrentThreadId));
+    SerialLabel('   AS : ', Sched_GetThreadAddrSpaceRaw(Sched_GetCurrentThreadId));
+    Serial_WriteString(W(#13#10));
     PageFaultHandler := KillCurrentRing3(currentRsp, False);
     Exit;
   end;
