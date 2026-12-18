@@ -49,6 +49,14 @@ procedure Vmm_DestroyUserSpace(pml4Phys: QWord);
   (0 when nothing was mapped). The caller owns the frame's reference. }
 function Vmm_UnmapPageIn(virtAddr: QWord; pml4Dir: Pointer): QWord;
 
+{ Raw table entries on the way to `va` in the space `pml4Phys` (0 once a level
+  is missing); for fault reports. }
+procedure Vmm_Walk(pml4Phys, va: QWord; out e4, e3, e2, e1: QWord);
+{ Debug audit (see Pmm_DebugOn): report every user mapping in the space that
+  points at a frame the allocator considers free. Returns how many. `who` is
+  only printed (the owning thread id). }
+function Vmm_AuditSpace(pml4Phys: QWord; who: Cardinal): Cardinal;
+
 function  Vmm_GetPml4: Pointer;
 function  Vmm_ReadCr3: QWord;
 procedure Vmm_LoadPml4(pml4: Pointer);
@@ -519,6 +527,87 @@ begin
   Pmm_FreePage(Pointer(pml4));
 
   Spinlock_ReleaseSafe_Pas(@Vmm_Lock, irq);
+end;
+
+procedure Vmm_Walk(pml4Phys, va: QWord; out e4, e3, e2, e1: QWord);
+var
+  t: PQWord;
+begin
+  e4 := 0; e3 := 0; e2 := 0; e1 := 0;
+  if (pml4Phys = 0) or (pml4Phys >= PhysLimit) then Exit;
+  t := PQWord(Pointer(pml4Phys));
+  e4 := t[(va shr 39) and 511];
+  if ((e4 and ENTRY_PRESENT) = 0) or (EntryToPtr(e4) = nil) then Exit;
+  t := PQWord(EntryToPtr(e4));
+  e3 := t[(va shr 30) and 511];
+  if ((e3 and ENTRY_PRESENT) = 0) or ((e3 and ENTRY_HUGE) <> 0) or (EntryToPtr(e3) = nil) then Exit;
+  t := PQWord(EntryToPtr(e3));
+  e2 := t[(va shr 21) and 511];
+  if ((e2 and ENTRY_PRESENT) = 0) or ((e2 and ENTRY_HUGE) <> 0) or (EntryToPtr(e2) = nil) then Exit;
+  t := PQWord(EntryToPtr(e2));
+  e1 := t[(va shr 12) and 511];
+end;
+
+procedure AuditNote(who: Cardinal; what: PWord; va, frame: QWord);
+begin
+  Terminal_SetColor_Pas($00FF0000);
+  Terminal_Print_Pas(W('[!] AUDIT: thread '));
+  Terminal_PrintDec_Pas(who);
+  Terminal_Print_Pas(what);
+  Terminal_PrintHex_Pas(va);
+  Terminal_Print_Pas(W(' -> free frame '));
+  Terminal_PrintHex_Pas(frame);
+  Terminal_Print_Pas(W(#13#10));
+end;
+
+function Vmm_AuditSpace(pml4Phys: QWord; who: Cardinal): Cardinal;
+var
+  pml4, pdpt, pd, pt: PQWord;
+  i4, i3, i2, i1: Integer;
+  e4, e3, e2, e1, va, frame: QWord;
+  bad: Cardinal;
+begin
+  bad := 0;
+  Vmm_AuditSpace := 0;
+  if (pml4Phys = 0) or (pml4Phys = Vmm_Pml4Phys) or (pml4Phys >= PhysLimit) then Exit;
+  pml4 := PQWord(Pointer(pml4Phys));
+  for i4 := 0 to 255 do
+  begin
+    e4 := pml4[i4];
+    if e4 = Vmm_Pml4[i4] then Continue;
+    if ((e4 and ENTRY_PRESENT) = 0) or ((e4 and ENTRY_USER) = 0) or (EntryToPtr(e4) = nil) then Continue;
+    if Pmm_FrameIsFree(EntryToPtr(e4)) then begin AuditNote(who, W(' table L3 of '), QWord(i4) shl 39, e4 and PHYS_ADDR_MASK); Inc(bad); Continue; end;
+    pdpt := PQWord(EntryToPtr(e4));
+    for i3 := 0 to 511 do
+    begin
+      e3 := pdpt[i3];
+      if ((e3 and ENTRY_PRESENT) = 0) or ((e3 and ENTRY_USER) = 0) or (EntryToPtr(e3) = nil) then Continue;
+      if Pmm_FrameIsFree(EntryToPtr(e3)) then begin AuditNote(who, W(' table L2 of '), (QWord(i4) shl 39) or (QWord(i3) shl 30), e3 and PHYS_ADDR_MASK); Inc(bad); Continue; end;
+      pd := PQWord(EntryToPtr(e3));
+      for i2 := 0 to 511 do
+      begin
+        e2 := pd[i2];
+        if ((e2 and ENTRY_PRESENT) = 0) or ((e2 and ENTRY_USER) = 0) or
+           ((e2 and ENTRY_HUGE) <> 0) or (EntryToPtr(e2) = nil) then Continue;
+        va := (QWord(i4) shl 39) or (QWord(i3) shl 30) or (QWord(i2) shl 21);
+        if Pmm_FrameIsFree(EntryToPtr(e2)) then begin AuditNote(who, W(' table L1 of '), va, e2 and PHYS_ADDR_MASK); Inc(bad); Continue; end;
+        pt := PQWord(EntryToPtr(e2));
+        for i1 := 0 to 511 do
+        begin
+          e1 := pt[i1];
+          if ((e1 and ENTRY_PRESENT) = 0) or ((e1 and ENTRY_USER) = 0) then Continue;
+          frame := e1 and PHYS_ADDR_MASK;
+          if (frame = 0) or (frame >= PhysLimit) then Continue;
+          if Pmm_FrameIsFree(Pointer(frame)) then
+          begin
+            AuditNote(who, W(' maps '), va or (QWord(i1) shl 12), frame);
+            Inc(bad);
+          end;
+        end;
+      end;
+    end;
+  end;
+  Vmm_AuditSpace := bad;
 end;
 
 { ── cdecl exports for VMM.cs ── }

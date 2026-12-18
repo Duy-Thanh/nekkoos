@@ -12,14 +12,14 @@
 
   >>> THE RULE (AGENTS.md section 2.3, cost a triple fault twice) <<<
   A handler may return a *different* RSP only when it really switched
-  threads, i.e. the value came from Sched_SwitchTask or Disp_KeyboardRead.
+  threads, i.e. the value came from Sched_SwitchTask.
   Every other case must leave the function through the final
   `SyscallHandler := currentRsp`. The Disp_* helpers return success codes
   (0 or 1); using one as a return value reboots the machine.
 
   To make that hard to get wrong here, the case bodies never assign to the
   function result. `switched` is the only way out early, and it is set
-  from Sched_SwitchTask / Disp_KeyboardRead alone.
+  from Sched_SwitchTask alone.
   =========================================================================
 }
 unit syscall_dispatch;
@@ -256,13 +256,6 @@ begin
     { 3: clear screen }
     3: Ctx_SetRet(ctx, Disp_ClearScreen(id, Ctx_GetArg(ctx, 1)));
 
-    { 4: keyboard read. The ONE case whose helper returns a real RSP. }
-    4:
-      begin
-        switchedRsp := Disp_KeyboardRead(id, False, ctx, currentRsp);
-        switched := True;
-      end;
-
     { 5: send IPC }
     5:
       begin
@@ -483,7 +476,7 @@ begin
     { 108-111: what a shell needs from the kernel (proc_syscalls.pas) }
     108: Proc_SysInfo(Cardinal(Ctx_GetArg(ctx, 1)), currentTicks, ctx);
     109: Proc_Spawn(id, caps, ctx);
-    110: Proc_Power(Cardinal(Ctx_GetArg(ctx, 1)), caps, ctx);
+    110: Proc_Power(id, Cardinal(Ctx_GetArg(ctx, 1)), caps, ctx);
     111: Proc_Logout(id, ctx);
 
     { 89: my UID }
@@ -553,6 +546,33 @@ begin
       else
         Ctx_SetRet(ctx, 0);
 
+    { 115: terminate another thread (the power server, on the way out) }
+    115:
+      begin
+        Ctx_SetRet(ctx, 0);
+        tmpId := Integer(Ctx_GetArg(ctx, 1));
+        if ((caps and CAP_KILL) <> 0) and (tmpId > 0) and (tmpId <> id) and
+           (tmpId < Sched_GetThreadCount) and (Sched_GetThreadPriority(tmpId) <> 99) then
+        begin
+          irq := Sched_AcquireSchedLockSafe;
+          Sched_SetThreadActive(tmpId, 0);
+          Sched_SetThreadUID(tmpId, 9999);
+          Sched_ReleaseSchedLockSafe(irq);
+          Ctx_SetRet(ctx, 1);
+        end;
+      end;
+
+    { 116: the foreground thread (the only one the keyboard server answers);
+      all ones when there is none }
+    116:
+      begin
+        tmpId := Sched_GetForegroundTask;
+        if (tmpId >= 0) and (tmpId < Sched_GetThreadCount) and (Sched_GetThreadActive(tmpId) <> 0) then
+          Ctx_SetRet(ctx, QWord(tmpId))
+        else
+          Ctx_SetRet(ctx, $FFFFFFFF);
+      end;
+
     { 114: serial number of the process in a thread slot (0 = none). A slot id
       is reused; the serial is not, so (id, serial) names one process. }
     114:
@@ -603,6 +623,13 @@ begin
           Ctx_SetRet2(ctx, targetVAddr);
         end;
       end;
+
+    { 117: the console server takes the text screen }
+    117:
+      if (caps and CAP_CONSOLE) = 0 then
+        Ctx_SetRet(ctx, 0)
+      else
+        Disp_ConsoleAttach(id, ctx);
 
     { 399: reset the text cursor }
     399:

@@ -414,7 +414,8 @@ begin
   begin
     if App_ReceiveIPC(@Msg[0]) = 1 then
     begin
-      if App_MsgType(@Msg[0]) = AUTH_OPEN then DoOpen(App_MsgSender(@Msg[0]))
+      if App_MsgType(@Msg[0]) = $DEAD then App_Exit
+      else if App_MsgType(@Msg[0]) = AUTH_OPEN then DoOpen(App_MsgSender(@Msg[0]))
       else if App_MsgType(@Msg[0]) = AUTH_VERIFY then DoVerify(App_MsgSender(@Msg[0]));
     end
     else

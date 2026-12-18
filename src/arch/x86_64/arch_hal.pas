@@ -94,7 +94,6 @@ function Hal_MsToTicks(ms: QWord): QWord;
 { Seconds since midnight of the battery-backed clock, and a human-readable
   print of the current date and time to the console. }
 function Hal_WallClockSeconds: QWord;
-procedure Hal_PrintWallClock;
 
 { ── Cores ─────────────────────────────────────────────────────────────────── }
 
@@ -150,6 +149,10 @@ procedure Hal_ActivateAddressSpace(space: QWord);
 { Free every page and table reachable from a user address space, then the
   root itself. The kernel space must never be passed. }
 procedure Hal_DestroyAddressSpace(space: QWord);
+{ Memory debugging (PMM_DEBUG): are the checks on, and report the mappings in
+  `space` that point at frames the allocator considers free. }
+function Hal_DebugChecks: Boolean;
+function Hal_DebugAuditSpace(space: QWord; who: Cardinal): Cardinal;
 
 { ── Thread start frames ───────────────────────────────────────────────────── }
 { A new thread starts by being "returned into": the scheduler switches to the
@@ -267,11 +270,6 @@ function HAL_GetTickCount: QWord; cdecl; external name 'HAL_GetTickCount';
 function Hal_WallClockSeconds: QWord;
 begin
   Hal_WallClockSeconds := RTC_GetSeconds;
-end;
-
-procedure Hal_PrintWallClock;
-begin
-  RTC_PrintCurrentTime;
 end;
 
 function Hal_MultiCoreActive: Boolean;
@@ -419,6 +417,16 @@ end;
 procedure Hal_ActivateAddressSpace(space: QWord);
 begin
   Arch_LoadPageTable(space);
+end;
+
+function Hal_DebugChecks: Boolean;
+begin
+  Hal_DebugChecks := Pmm_DebugOn;
+end;
+
+function Hal_DebugAuditSpace(space: QWord; who: Cardinal): Cardinal;
+begin
+  Hal_DebugAuditSpace := Vmm_AuditSpace(space, who);
 end;
 
 procedure Hal_DestroyAddressSpace(space: QWord);

@@ -81,7 +81,7 @@ iretq                  ; restore RIP, CS, RFLAGS, RSP, SS từ stack mới
 Trong `src/kernel/pas/syscall_dispatch.pas`:
 - Mọi `Disp_*` (trong `syscall_impl.pas`) trả về **mã thành công/lỗi**, KHÔNG phải RSP → gọi xong rồi để rơi xuống
   `SyscallHandler := currentRsp` cuối hàm.
-- Chỉ hai nguồn được gán vào `switchedRsp`/`switched := True`: **`Sched_SwitchTask`** và **`Disp_KeyboardRead`**
+- Chỉ hai nguồn được gán vào `switchedRsp`/`switched := True`: **`Sched_SwitchTask`** (syscall 4 đã bị xoá: bàn phím là server Ring 3)
   (syscall 4, 97, 98, 100, và nhánh jailed-phantom).
 - Case mới: kiểm tra từng nhánh — đây đã gây auto-reboot 2 lần (`f2d002f`).
 
@@ -223,7 +223,7 @@ Không có vDSO, không có địa chỉ kernel trong app. Cổng I/O là `in`/`
 | 1 | Print |  |
 | 2 | DrawPixel |  |
 | 3 | Clear |  |
-| 4 | GetChar | đọc bàn phím, có thể chuyển thread |
+| 4 | (đã bỏ) | `App_GetChar` nay gọi server `KBD.EXE` bằng IpcCall; chỉ chương trình foreground nhận được phím |
 | 5 | SendIPC |  |
 | 6 | AllocMem |  |
 | 7 | GrantPort | root; theo thread |
@@ -256,13 +256,16 @@ Không có vDSO, không có địa chỉ kernel trong app. Cổng I/O là `in`/`
 | 105 | IpcCall | gửi (đích, loại, payload) rồi **chặn** đến khi đích trả lời hoặc 5 s; trả 1 nếu đã gửi, 0 nếu bị từ chối |
 | 106 | IpcReply | (client, giá trị): chỉ thread mà client đã gọi mới trả lời được; trả 1/0 |
 | 107 | IpcCallResult | sau 105: 1 và câu trả lời ở kết quả 2, hoặc 0 nếu hết giờ |
-| 108 | SysInfo | (loại): 0 MiB trống, 1 uptime ms (trả về); 2 in danh sách PCI; 3 in đồng hồ phần cứng |
+| 108 | SysInfo | (loại): 0 MiB trống, 1 uptime ms (trả về); kernel không còn in giờ hay liệt kê PCI: `date` do `CLOCK.EXE` (`CAP_IOPORT`, message $B301), `pci` do `PCI.EXE` |
 | 109 | Spawn | (tên UTF-16, ảnh chương trình, độ dài, cờ bit 0 = daemon): chạy một ảnh ELF nằm trong bộ nhớ của người gọi (người gọi tự đọc file qua daemon FAT16, xem `fs_client.pas`); con thừa kế quyền của cha; daemon cần `CAP_SPAWN_DAEMON` |
-| 110 | Power | 0 tắt máy, 1 khởi động lại; cần `CAP_POWER` |
+| 110 | Power | 0 tắt máy, 1 khởi động lại (kernel chuyển yêu cầu cho `POWER.EXE`, cần `CAP_POWER`); 2/3 = hành động cuối, chỉ `POWER.EXE` được gọi |
 | 111 | Logout | kết thúc phiên, hiện lại màn hình đăng nhập |
 | 112 | Elevate | (tid): nâng thread lên root; chỉ thread có `CAP_AUTHORITY` (AUTH.EXE) |
 | 113 | Unelevate | (uid, gid, caps): trả quyền; chỉ thread đang bị nâng |
 | 114 | ThreadSerial | (tid): số serial duy nhất của tiến trình trong ô thread (0 = không có). Id ô thread bị tái dùng, serial thì không; mọi bảng theo-client phải khoá theo (id, serial) |
+| 115 | Terminate | (tid): kết thúc một thread; cần `CAP_KILL` (chỉ `POWER.EXE`) |
+| 116 | GetForeground | thread foreground, hoặc toàn bit 1 |
+| 117 | ConsoleAttach | chỉ `CAP_CONSOLE` (`CONSOLE.EXE`): map vòng chữ vào người gọi, trả địa chỉ; kết quả 2 = vị trí con trỏ (x thấp, y cao). Từ lúc này kernel không vẽ chữ nữa |
 | 399 | ResetCursor |  |
 
 ### 4.3 Syscall dispatch flow
@@ -380,7 +383,7 @@ Serial log: QEMU redirect serial → `/tmp/serial.log` (dùng để debug).
 **Nguyên nhân:** `case 12: return X86SyscallImpl.DispatchMapPhysicalMemory(...)` — Dispatch trả về `1` (success). IsrSyscall thực hiện `mov rsp, 1` → `iretq` → triple fault → CPU reset
 **Fix:** Đổi `return Dispatch...()` thành `Dispatch...(); break;`
 **Commit:** `f2d002f`
-**Quy tắc:** Chỉ `DispatchKeyboardRead` được phép `return` (trả về RSP thật cho context switch). Mọi Dispatch khác: gọi xong rồi `break`.
+**Quy tắc:** Không Dispatch nào được `return` RSP; chỉ `Sched_SwitchTask` cho RSP thật. Mọi Dispatch: gọi xong rồi `break`.
 
 ### 6.3 ❌ FPC RTTI → link error
 
@@ -578,7 +581,7 @@ Một unit port/viết mới **chưa từng chạy** gần như chắc chắn c�
 ```
 1. Chọn ID chưa dùng (grep `case` trong syscall_dispatch.pas)
 2. Viết thân hàm Disp_* ở syscall_impl.pas (trả mã, KHÔNG phải RSP — §2.3)
-3. Thêm case vào syscall_dispatch.pas; chỉ Sched_SwitchTask/Disp_KeyboardRead được gán switchedRsp
+3. Thêm case vào syscall_dispatch.pas; chỉ Sched_SwitchTask được gán switchedRsp
 4. Nếu app cần gọi: thêm wrapper trong `app_api.pas` (cả bản ARM64)
 5. Ghi vào bảng §4.1
 ```
@@ -1039,3 +1042,30 @@ Cách phát hiện hiệu quả: **đối chiếu từng hàm với bản gốc,
   Bảng client của daemon khoá theo (thread id, serial); client đã chết bị dọn khi bảng đầy hoặc khi id đó gửi lại. Bảng đầy toàn client sống thì
   `FS_OPEN_REQ` trả 0 (không đuổi client đang sống). Mọi unit dùng FAT16 lấy cửa sổ bằng `Fs_Window`, không gọi `App_GetSharedMem`.
 - `TThread` nay dài 672 byte (thêm `Serial` ở cuối, cộng một ô đệm để giữ bội số 16 cho FXSAVE); `THREAD_SIZE` trong `fpc_runtime.pas` phải khớp.
+
+### 15.5 Server phần cứng (G5.4, 2026-12-17)
+
+- `KBD.EXE` (không cần quyền): ISR IRQ1 đọc cổng 0x60 rồi gửi scancode, người gửi = `IRQ_SENDER_KEYBOARD` ($FFFF0001, không chương trình nào giả được);
+  bảng dịch nằm ở `scancode.pas`, dùng chung cho server và cổng khoá nền tảng của kernel (`hardware_checks`, chạy trước mọi chương trình).
+- Chuột: ISR chuyển từng byte (type 4, người gửi `IRQ_SENDER_MOUSE`), `mouse_app` tự ghép gói 3 byte.
+- `PCI.EXE` (`CAP_IOPORT`): lệnh `pci`. Kernel chỉ còn `Pci_DisableAllBusMastering` lúc boot.
+- `POWER.EXE` (`CAP_POWER|CAP_IPC_PRIV|CAP_PROCINFO|CAP_KILL`): tuần tự hoá tắt máy/khởi động lại; kernel chỉ làm bước cuối (`Power_Final`).
+- Daemon nào được yêu cầu thoát bằng `$DEAD` thì phải xử lý nó (auth, pci đã có), không thì bị `Terminate` sau 5 s.
+- ARM64: syscall 4 và `Disp_KeyboardRead` đã bị xoá khỏi bản generic; G6 phải viết server bàn phím (UART) và power cho ARM64.
+- `CLOCK.EXE` (`CAP_IOPORT`, tuỳ chọn): đọc CMOS và in giờ (múi giờ `ZONE_HOURS` = 7) cho lệnh `date`.
+- `POWER.EXE` nhận diện idle task bằng `App_ThreadSerial(tid) = 0` (thread kernel không có serial), không so tên.
+- `mouse_app` tra `DSRV.EXE` muộn và kiểm tra lại serial, nên dsrv chạy sau vẫn nhận chuột. Test: `test/automation/mouse_test.py` (trong `make test`).
+- **Lỗi có sẵn, ngẫu nhiên (~1/20 boot), chưa tìm ra nguyên nhân:** một Ring-3 app page fault khi nạp lệnh (ERR 0x14) ở địa chỉ nằm ngoài ảnh của nó. Lần bắt được có chẩn đoán: thread 4 (`ATA.EXE`, ảnh chỉ tới 0x4000) nhảy tới `0x40000000440E`, địa chỉ nằm trong mã của `SHELL.EXE` (0x2000–0x5330), RAX = `0x64` (ký tự vừa gõ), `CR3` = `AS` của thread, PTE (L1) bằng 0, audit không thấy mapping nào trỏ vào khung đã free. Tức là **ngữ cảnh (RIP, RAX, RSP) của shell được chạy dưới thread ATA**: không phải mất map hay đếm tham chiếu sai. Nghi: `Rsp` của một thread bị lưu nhầm ô, hoặc hai chủ cùng dùng một kernel stack. Đã gài bẫy trong `SwitchTask` (`StackAlarm`: báo khi RSP lưu/nạp không nằm trong kernel stack của thread, kèm 32 lần chuyển gần nhất); 16 lần chạy sau đó chưa kích hoạt. Gặp `SCHED ALARM` thì giữ log.
+- **Công cụ gỡ lỗi bộ nhớ (`PMM_DEBUG` trong pmm.pas, đang bật):** khung vừa free được tô `$DE` và kiểm tra lại khi cấp lại (báo `a freed frame was written to`); khi một không gian địa chỉ bị huỷ, mọi không gian còn sống được soát xem có mapping trỏ vào khung free không (`AUDIT`); page fault Ring 3 in thêm `ERR/CR3/TID/AS`, bảng trang dọc đường (`WALK`), và số vi phạm audit.
+- `FreeMem` (syscall 103) chỉ gỡ trong `[HeapStart, AppHeapBase)` của chính tiến trình (không đụng ảnh, stack); `CreateSharedBuffer` (101) kiểm tra thread đích còn sống bên trong khoá scheduler.
+- Khi viết script đo riêng: phải xoá `serial.log` trước mỗi lần chạy QEMU, nếu không `wait_for` khớp log cũ và script gõ phím trước khi boot xong.
+
+### 15.6 Console server (G5.5, 2026-12-17)
+
+- `CONSOLE.EXE` (`CAP_FRAMEBUFFER|CAP_BIGMEM|CAP_CONSOLE`, tuỳ chọn) giữ màn hình chữ: font (`termfont.pas`, dùng chung với terminal của kernel), con trỏ, xuống dòng, cuộn, xoá.
+- Kernel vẫn vẽ chữ lúc boot. Khi server gọi syscall 117, `terminal.pas` ngừng vẽ và ghi từng ký tự (kèm màu của thread) vào một vòng chia sẻ: 1 trang header (tail do server ghi, head do kernel ghi, số mục bị bỏ, cờ đánh thức) + 64 trang mục 8 byte. Bản sao serial vẫn do kernel làm ngay tại chỗ nên test đọc serial không đổi.
+- Vòng đầy thì kernel **bỏ** ký tự và đếm (`header[2]`); không chặn được vì có thể đang giữ khoá/tắt ngắt. Đánh thức server bằng IPC type $B401 (người gửi 0), gửi ở mỗi lần nhả khoá màn hình và trong idle loop (`Con_FlushWake`).
+- Server chết (`TerminateTask`) thì kernel lấy lại màn hình và xoá nó; `Power_Final` cũng lấy lại màn hình để in dòng cuối. `POWER.EXE` không dừng `CONSOLE.EXE` khi tắt máy.
+- Syscall 52 (redirect) bị từ chối khi server đang giữ màn hình; không app nào dùng nó.
+- Panic/exception của kernel chỉ ghi serial (như trước). ARM64: `terminal.pas` chỉ có hàm rỗng cho `Terminal_SetSink_Pas`/`TakeWake`, chưa có server (G6).
+- Test: `test/automation/console_test.py` (kernel báo bàn giao, chữ hiện trên màn hình, `clear` làm trống).

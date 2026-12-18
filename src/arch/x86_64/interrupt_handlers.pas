@@ -34,7 +34,7 @@ interface
 implementation
 
 uses arch_interface, io, kstring, terminal, console, serial, vmm, apic, pic,
-  scheduler, ipc_kernel, input_drv, power;
+  scheduler, ipc_kernel, input_drv, kstate, power, pmm;
 
 { Register frame pushed by the ISR stubs, as byte offsets from the saved RSP.
   The layout is the one ContextLayout.cs described: 15 GPRs, an error code
@@ -285,7 +285,7 @@ end;
 function PageFaultHandler(currentRsp: QWord): QWord; cdecl; public name 'PageFaultHandler';
 var
   frame: PQWord;
-  faultAddr, cs: QWord;
+  faultAddr, cs, w4, w3, w2, w1: QWord;
 begin
   if StackPointerBad(currentRsp) then
   begin
@@ -311,6 +311,34 @@ begin
   begin
     AnnounceKill(#13#10'[!] MPU: SEGMENTATION FAULT IN RING 3 APP! Terminated!'#13#10);
     PanicToSerial(W(' [EXCEPTION 0x0E] Ring 3 PAGE FAULT - App Killed'), frame, faultAddr);
+    { Which address space was loaded, and which one the thread believes it has. }
+    SerialLabel('   ERR: ', CtxAt(frame, CTX_ERROR));
+    SerialLabel('   CR3: ', Vmm_ReadCr3);
+    SerialLabel('   TID: ', QWord(Sched_GetCurrentThreadId));
+    SerialLabel('   AS : ', Sched_GetThreadAddrSpaceRaw(Sched_GetCurrentThreadId));
+    Serial_WriteString(W(#13#10));
+    { The table entries on the way to the faulting address, as the CPU saw them
+      (CR3) and as the thread's record says (AS), and what the frame is. }
+    Vmm_Walk(Vmm_ReadCr3 and QWord($000FFFFFFFFFF000), faultAddr, w4, w3, w2, w1);
+    SerialLabel('   WALK(CR3) L4: ', w4); SerialLabel(' L3: ', w3);
+    SerialLabel(' L2: ', w2); SerialLabel(' L1: ', w1);
+    Serial_WriteString(W(#13#10));
+    Vmm_Walk(Sched_GetThreadAddrSpaceRaw(Sched_GetCurrentThreadId), faultAddr, w4, w3, w2, w1);
+    SerialLabel('   WALK(AS)  L4: ', w4); SerialLabel(' L3: ', w3);
+    SerialLabel(' L2: ', w2); SerialLabel(' L1: ', w1);
+    Serial_WriteString(W(#13#10));
+    if (w1 and 1) <> 0 then
+    begin
+      SerialLabel('   frame refs: ', Pmm_RefCount(Pointer(w1 and QWord($000FFFFFFFFFF000))));
+      if Pmm_FrameIsFree(Pointer(w1 and QWord($000FFFFFFFFFF000))) then
+        Serial_WriteString(W(' (FRAME IS FREE)'));
+      Serial_WriteString(W(#13#10));
+    end;
+    if Pmm_DebugOn then
+      SerialLabel('   audit violations: ',
+        Vmm_AuditSpace(Sched_GetThreadAddrSpaceRaw(Sched_GetCurrentThreadId),
+          Cardinal(Sched_GetCurrentThreadId)));
+    Serial_WriteString(W(#13#10));
     PageFaultHandler := KillCurrentRing3(currentRsp, False);
     Exit;
   end;
@@ -371,9 +399,10 @@ var
 begin
   scanCode := Io_In8($60);
 
-  { Receiver 0 is a broadcast: syscall 4 (GetChar) scans the whole mailbox,
-    while a window-manager style reader asking for its own PID ignores it. }
-  IpcK_SendFromInterrupt(1, 33, 0, scanCode);
+  { The scancode is read here (the controller keeps its IRQ asserted until
+    it is) and handed to the keyboard server, which does the translation. }
+  if kstate_KbdDaemonId <> 0 then
+    IpcK_SendFromInterrupt(1, IRQ_SENDER_KEYBOARD, kstate_KbdDaemonId, scanCode);
 
   if Apic_IsAwake then Apic_SendEOI
   else Pic_SendEOI;
@@ -382,7 +411,6 @@ end;
 function MouseHandler(currentRsp: QWord): QWord; cdecl; public name 'MouseHandler';
 var
   status, data: Byte;
-  payload: QWord;
 begin
   while True do
   begin
@@ -392,12 +420,10 @@ begin
 
     data := Io_In8($60);
 
+    { The daemon assembles the packets; the mailbox send is safe from an ISR
+      and cannot kill the stack. }
     if Mouse_GetUseDaemon and (Mouse_GetDaemonId <> 0) then
-    begin
-      if Mouse_FeedByte(data, payload) then
-        { The mailbox send is safe from an ISR and cannot kill the stack. }
-        IpcK_SendFromInterrupt(2, 44, Mouse_GetDaemonId, payload);
-    end;
+      IpcK_SendFromInterrupt(4, IRQ_SENDER_MOUSE, Mouse_GetDaemonId, data);
   end;
 
   if Apic_IsAwake then Apic_SendEOI

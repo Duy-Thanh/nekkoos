@@ -149,6 +149,10 @@ procedure Hal_ActivateAddressSpace(space: QWord);
 { Free every page and table reachable from a user address space, then the
   root itself. The kernel space must never be passed. }
 procedure Hal_DestroyAddressSpace(space: QWord);
+{ Memory debugging (PMM_DEBUG): are the checks on, and report the mappings in
+  `space` that point at frames the allocator considers free. }
+function Hal_DebugChecks: Boolean;
+function Hal_DebugAuditSpace(space: QWord; who: Cardinal): Cardinal;
 
 { ── Thread start frames ───────────────────────────────────────────────────── }
 { A new thread starts by being "returned into": the scheduler switches to the
@@ -735,6 +739,16 @@ begin
       FreeTree(PQWord(e and ADDR_MASK), level + 1);
   end;
   Pmm_FreePage(table);
+end;
+
+function Hal_DebugChecks: Boolean;
+begin
+  Hal_DebugChecks := False;
+end;
+
+function Hal_DebugAuditSpace(space: QWord; who: Cardinal): Cardinal;
+begin
+  Hal_DebugAuditSpace := 0;
 end;
 
 procedure Hal_DestroyAddressSpace(space: QWord);

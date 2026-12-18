@@ -39,7 +39,7 @@ procedure Kernel_IdleLoop; cdecl;
 
 implementation
 
-uses arch_interface, arch_hal, ipc_kernel, prng, strandscheduler, scheduler;
+uses arch_interface, arch_hal, ipc_kernel, prng, strandscheduler, scheduler, console;
 
 type
   TIdleHook = procedure;
@@ -80,6 +80,7 @@ begin
     Strand_RunCycle;
 
     if IdleHook <> nil then TIdleHook(IdleHook)();
+    Con_FlushWake;
 
     { Halt rather than only yielding: under KVM a bare yield does not always
       let other threads run, whereas halting sleeps until the next timer tick

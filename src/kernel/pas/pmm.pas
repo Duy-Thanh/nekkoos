@@ -1,595 +1,168 @@
 {
-  =========================================================================
-  NekkoOS - A 64-bit x86-64 Educational Operating System
-  Copyright (C) 2026 Nguyen Duy Thanh (Nekkochan)
-  Licensed under the GNU General Public License v3.0 (GPLv3)
-  =========================================================================
-  MODULE: PMM - Physical Memory Manager bitmap allocator (Pascal Implementation)
-  PURPOSE: Pure, architecture-independent bitmap allocation algorithm ported
-           from src/PMM.cs. Firmware/boot-protocol specific memory-map
-           parsing (UEFI EFI_MEMORY_DESCRIPTOR walking) stays in Kernel-side
-           C# (src/PMM.cs Init()) since that belongs to the boot-glue layer,
-           not the CPU architecture layer - this module only owns the
-           bitmap search/mark/clear algorithm, so it works unmodified on
-           any future architecture as long as "physical page index" is a
-           valid concept there.
-  =========================================================================
+  MODULE: PMM - lớp tương thích mỏng trên mm_frame (R1). Mã mới gọi MmFrame_* trực tiếp (xem docs/design/mm_frame.md);
+  unit này chỉ còn giữ chữ ký Pmm_* cũ cho tới khi mọi nơi gọi được chuyển, rồi sẽ bị xoá.
+  Hành vi cũ giữ nguyên: trang cấp ra đã xoá 0, thấp trước (DMA32), free khung ngoài RAM/khung RESERVED bị bỏ qua êm.
+  Hành vi mới: free khung đã free = lỗi nghiêm trọng (mm_frame fail-stop), thay cho cảnh báo.
 }
-
 unit pmm;
 
 {$mode objfpc}
 {$h+}
 {$inline on}
+{$TYPEINFO OFF}
 
 interface
 
-const
-  PMM_INVALID_INDEX: QWord = QWord($FFFFFFFFFFFFFFFF);
-
-{ [STATE] Được Init() bên C# gọi để đăng ký bitmap + kích thước bộ nhớ vật lý }
-procedure PMM_SetState(aBitmap: PByte; aTotalPages: QWord; aBitmapSize: QWord; aFreePages: QWord); cdecl; public name 'PMM_SetState_Pas';
-procedure PMM_SetFreePages(aFreePages: QWord); cdecl; public name 'PMM_SetFreePages_Pas';
-
-{ [BITMAP OPS] Dùng nội bộ trong Init() để đánh dấu vùng nhớ free/reserved }
-procedure PMM_SetBit(index: QWord); cdecl; public name 'PMM_SetBit_Pas';
-procedure PMM_ClearBit(index: QWord); cdecl; public name 'PMM_ClearBit_Pas';
-function PMM_TestBit(index: QWord): Byte; cdecl; public name 'PMM_TestBit_Pas';
-
-{ [QUERIES] }
 function PMM_GetTotalPages: QWord; cdecl; public name 'PMM_GetTotalPages_Pas';
 function PMM_GetFreePages: QWord; cdecl; public name 'PMM_GetFreePages_Pas';
 
-{ [ALLOCATOR CORE] Không tự khóa (locking do C# Spinlock đảm nhiệm bên ngoài).
-  Trả về PMM_INVALID_INDEX nếu thất bại. }
-function PMM_AllocatePageIndex: QWord; cdecl; public name 'PMM_AllocatePageIndex_Pas';
-function PMM_AllocatePageBelow4GBIndex: QWord; cdecl; public name 'PMM_AllocatePageBelow4GBIndex_Pas';
-function PMM_AllocateContiguousIndex(count: QWord): QWord; cdecl; public name 'PMM_AllocateContiguousIndex_Pas';
-
-{ [FREE] Trả về: 0 = no-op (trang bảo vệ / ngoài phạm vi), 1 = free thành công,
-  2 = double-free / trang chưa được cấp phát (caller sẽ in cảnh báo). }
-function PMM_FreePageByIndex(index: QWord): Byte; cdecl; public name 'PMM_FreePageByIndex_Pas';
-
-{ [HIGH-LEVEL API] Bọc các primitive index ở trên bằng spinlock + zero-fill
-  và trả về con trỏ thật. Đây là API mà code kernel dùng (thay cho PMM.cs).
-  Zero-fill nằm NGOÀI khoá để không giữ lock trong lúc memset 4 KiB. }
-
-{ Build the page bitmap from the UEFI memory map. The bitmap lives at
-  largestFreeStart (the biggest free region); only EfiConventionalMemory
-  (type 7) is handed out. Pages 0 and 8-9 stay reserved: page 0 is the null
-  trap and 8-9 hold the SMP trampoline and its mailboxes. }
+{ Dựng bộ cấp từ bản đồ bộ nhớ dạng EFI_MEMORY_DESCRIPTOR (loại 7 = dùng được). largestFreeStart không còn cần. }
 procedure Pmm_Init(mapPtr: PByte; mapSize, descSize, largestFreeStart: QWord);
-
 function Pmm_AllocatePage: Pointer;
 function Pmm_AllocatePageBelow4GB: Pointer;
 function Pmm_AllocateContiguousPages(count: QWord): Pointer;
-{ Drop one owner of the page. Pages are reference counted: Pmm_Allocate* hand
-  out a page with one owner, Pmm_RefPage adds another (a second address space
-  mapping the same frame), and the page returns to the allocator only when the
-  last owner lets go. Freeing a page nobody owns is ignored if it is reserved
-  memory (device registers, firmware, the kernel image: pages the allocator
-  never handed out, which processes can still map and later "free" when they
-  die) and reported if it is already free (double free). }
 procedure Pmm_FreePage(ptr: Pointer);
-
-{ Add one owner. False when the count is saturated (255). Reserved pages need
-  no counting and always succeed. }
 function Pmm_RefPage(ptr: Pointer): Boolean;
-
-{ Current owner count (0 for a free or reserved page); for tests and checks. }
 function Pmm_RefCount(ptr: Pointer): Byte;
+function Pmm_DebugOn: Boolean;
+function Pmm_FrameIsFree(ptr: Pointer): Boolean;
 
 implementation
 
-uses spinlock, libc, kstring, terminal;
+uses mm_frame, mm_platform;
 
 var
-  Bitmap: PByte = nil;
-  TotalPages: QWord = 0;
-  FreePages: QWord = 0;
-  BitmapSize: QWord = 0;
-  LastUsedIndex: QWord = 0;
-  { One byte per page: number of owners (0 = free or reserved). Lives right
-    after the bitmap. }
-  Refs: PByte = nil;
+  LegacyIgnored: QWord = 0;   { free/ref của khung ngoài RAM hoặc RESERVED bị bỏ qua (tạm thời, xem spec §7) }
 
-procedure PMM_SetState(aBitmap: PByte; aTotalPages: QWord; aBitmapSize: QWord; aFreePages: QWord); cdecl;
-begin
-  Bitmap := aBitmap;
-  TotalPages := aTotalPages;
-  BitmapSize := aBitmapSize;
-  FreePages := aFreePages;
-  LastUsedIndex := 0;
-end;
-
-procedure PMM_SetFreePages(aFreePages: QWord); cdecl;
-begin
-  FreePages := aFreePages;
-end;
-
-procedure PMM_SetBit(index: QWord); cdecl;
 var
-  byteIndex: QWord;
-begin
-  if index >= TotalPages then Exit;
-  if Bitmap = nil then Exit;
-  byteIndex := index div 8;
-  if byteIndex >= BitmapSize then Exit;
-  Bitmap[byteIndex] := Bitmap[byteIndex] or (Byte(1) shl (index mod 8));
-end;
+  LimitPages: QWord = 0;     { trang cao nhất mô tả trong bản đồ (kể cả MMIO), như PMM cũ }
 
-procedure PMM_ClearBit(index: QWord); cdecl;
+const
+  MAX_DESC = 512;
 var
-  byteIndex: QWord;
-begin
-  if index >= TotalPages then Exit;
-  if Bitmap = nil then Exit;
-  byteIndex := index div 8;
-  if byteIndex >= BitmapSize then Exit;
-  Bitmap[byteIndex] := Bitmap[byteIndex] and not (Byte(1) shl (index mod 8));
-end;
-
-function PMM_TestBit(index: QWord): Byte; cdecl;
-var
-  byteIndex: QWord;
-begin
-  PMM_TestBit := 0;
-  if index >= TotalPages then Exit;
-  if Bitmap = nil then Exit;
-  byteIndex := index div 8;
-  if byteIndex >= BitmapSize then Exit;
-  if (Bitmap[byteIndex] and (Byte(1) shl (index mod 8))) <> 0 then
-    PMM_TestBit := 1;
-end;
+  Regions: array[0..MAX_DESC * 3 - 1] of QWord;
 
 function PMM_GetTotalPages: QWord; cdecl;
 begin
-  PMM_GetTotalPages := TotalPages;
+  PMM_GetTotalPages := LimitPages;
 end;
 
 function PMM_GetFreePages: QWord; cdecl;
 begin
-  PMM_GetFreePages := FreePages;
-end;
-
-{ [OPTIMIZATION] Next-Fit: quét từ LastUsedIndex đến cuối, rồi vòng lại từ 0 }
-function PMM_AllocatePageIndex: QWord; cdecl;
-var
-  i: QWord;
-begin
-  PMM_AllocatePageIndex := PMM_INVALID_INDEX;
-  if TotalPages = 0 then Exit;
-
-  { Lượt 1: từ LastUsedIndex đến cuối }
-  for i := LastUsedIndex to TotalPages - 1 do
-  begin
-    if PMM_TestBit(i) = 0 then
-    begin
-      PMM_SetBit(i);
-      Dec(FreePages);
-      LastUsedIndex := i;
-      PMM_AllocatePageIndex := i;
-      Exit;
-    end;
-  end;
-
-  { Lượt 2: từ đầu đến LastUsedIndex (tránh QWord underflow khi LastUsedIndex=0) }
-  if LastUsedIndex > 0 then
-  begin
-    for i := 0 to LastUsedIndex - 1 do
-    begin
-      if PMM_TestBit(i) = 0 then
-      begin
-        PMM_SetBit(i);
-        Dec(FreePages);
-        LastUsedIndex := i;
-        PMM_AllocatePageIndex := i;
-        Exit;
-      end;
-    end;
-  end;
-end;
-
-{ [MEMORY CONSTRAINT] Cấp phát trang dưới 4GB cho SMP Trampoline (Protected Mode) }
-function PMM_AllocatePageBelow4GBIndex: QWord; cdecl;
-var
-  maxPage, i: QWord;
-begin
-  PMM_AllocatePageBelow4GBIndex := PMM_INVALID_INDEX;
-
-  maxPage := TotalPages;
-  if maxPage > 1048576 then maxPage := 1048576; { 4GB / 4096 }
-  if maxPage <= 10 then Exit;
-
-  for i := 10 to maxPage - 1 do { Skip pages 0-9 (protected) }
-  begin
-    if PMM_TestBit(i) = 0 then
-    begin
-      PMM_SetBit(i);
-      Dec(FreePages);
-      PMM_AllocatePageBelow4GBIndex := i;
-      Exit;
-    end;
-  end;
-end;
-
-{ [BƠM VIAGRA] Cấp phát count trang liền kề, không bao giờ chạm 16MB đầu tiên
-  (Vùng Đất Cấm), tuyệt đối không fallback về page 0. }
-function PMM_AllocateContiguousIndex(count: QWord): QWord; cdecl;
-var
-  i, j, startPage, consecutiveFree, searchStart: QWord;
-begin
-  PMM_AllocateContiguousIndex := PMM_INVALID_INDEX;
-  if count = 0 then Exit;
-  if count > 1024 * 1024 then Exit; { Giới hạn 4GB liền kề }
-  if TotalPages = 0 then Exit;
-
-  if LastUsedIndex > 4096 then searchStart := LastUsedIndex else searchStart := 4096;
-
-  { [VÒNG QUÉT CHÍNH] Tiến lên đỉnh RAM }
-  consecutiveFree := 0;
-  startPage := 0;
-  if searchStart < TotalPages then
-  begin
-    for i := searchStart to TotalPages - 1 do
-    begin
-      if PMM_TestBit(i) = 0 then
-      begin
-        if consecutiveFree = 0 then startPage := i;
-
-        if consecutiveFree < PMM_INVALID_INDEX - count then
-          Inc(consecutiveFree)
-        else
-        begin
-          consecutiveFree := 0;
-          Continue;
-        end;
-
-        if consecutiveFree = count then
-        begin
-          for j := startPage to startPage + count - 1 do
-          begin
-            if j < TotalPages then
-            begin
-              PMM_SetBit(j);
-              Dec(FreePages);
-            end;
-          end;
-          LastUsedIndex := startPage + count;
-          PMM_AllocateContiguousIndex := startPage;
-          Exit;
-        end;
-      end
-      else consecutiveFree := 0;
-    end;
-  end;
-
-  { [VÒNG QUÉT LẦN 2] Từ mốc 16MB (page 4096) đến searchStart - không bao giờ
-    quét ngược về page 0. }
-  if searchStart > 4096 then
-  begin
-    consecutiveFree := 0;
-    for i := 4096 to searchStart - 1 do
-    begin
-      if PMM_TestBit(i) = 0 then
-      begin
-        if consecutiveFree = 0 then startPage := i;
-
-        if consecutiveFree < PMM_INVALID_INDEX - count then
-          Inc(consecutiveFree)
-        else
-        begin
-          consecutiveFree := 0;
-          Continue;
-        end;
-
-        if consecutiveFree = count then
-        begin
-          for j := startPage to startPage + count - 1 do
-          begin
-            if j < TotalPages then
-            begin
-              PMM_SetBit(j);
-              Dec(FreePages);
-            end;
-          end;
-          LastUsedIndex := startPage + count;
-          PMM_AllocateContiguousIndex := startPage;
-          Exit;
-        end;
-      end
-      else consecutiveFree := 0;
-    end;
-  end;
-end;
-
-{ [THIẾT QUÂN LUẬT] Thu hồi 1 trang vật lý. Pages 0-9 (BIOS IVT + SMP
-  Trampoline) không bao giờ được free. }
-function PMM_FreePageByIndex(index: QWord): Byte; cdecl;
-const
-  minProtectedPage: QWord = 0;
-  maxProtectedPage: QWord = 9;
-begin
-  PMM_FreePageByIndex := 0; { no-op mặc định }
-
-  if (index >= minProtectedPage) and (index <= maxProtectedPage) then Exit;
-  if index >= TotalPages then Exit;
-
-  if PMM_TestBit(index) = 0 then
-  begin
-    PMM_FreePageByIndex := 2; { double-free / chưa cấp phát }
-    Exit;
-  end;
-
-  PMM_ClearBit(index);
-  Inc(FreePages);
-  if FreePages > TotalPages then FreePages := TotalPages; { Sanity clamp }
-
-  if index < LastUsedIndex then LastUsedIndex := index;
-
-  PMM_FreePageByIndex := 1;
-end;
-
-{ ═══════════════════════════════════════════════════════════════════════
-  HIGH-LEVEL API
-  ═══════════════════════════════════════════════════════════════════════ }
-
-var
-  { Serialises bitmap mutation across cores. The lock word itself lives in
-    .bss-like data, so it is safe to use from the very first allocation
-    (KernelMain resets it before any other subsystem runs). }
-  PmmLock: Cardinal = 0;
-
-function Pmm_AllocatePage: Pointer;
-var
-  irq: Byte;
-  index: QWord;
-begin
-  irq := Spinlock_AcquireSafe_Pas(@PmmLock);
-  index := PMM_AllocatePageIndex;
-  if (index <> PMM_INVALID_INDEX) and (Refs <> nil) then Refs[index] := 1;
-  Spinlock_ReleaseSafe_Pas(@PmmLock, irq);
-
-  if index = PMM_INVALID_INDEX then
-  begin
-    Pmm_AllocatePage := nil;
-    Exit;
-  end;
-
-  Pmm_AllocatePage := Pointer(index * 4096);
-  { Zero outside the lock: a 4 KiB memset must not hold the allocator. }
-  MemSet(Pmm_AllocatePage, 0, 4096);
-end;
-
-{ [MEMORY CONSTRAINT] SMP trampoline runs in Protected Mode, where CR3 is
-  effectively 32-bit. If the PML4 lives above 4 GiB the trampoline truncates
-  the address and jumps to garbage, so the allocation must stay under 4 GiB. }
-function Pmm_AllocatePageBelow4GB: Pointer;
-var
-  irq: Byte;
-  index: QWord;
-begin
-  irq := Spinlock_AcquireSafe_Pas(@PmmLock);
-  index := PMM_AllocatePageBelow4GBIndex;
-  if (index <> PMM_INVALID_INDEX) and (Refs <> nil) then Refs[index] := 1;
-  Spinlock_ReleaseSafe_Pas(@PmmLock, irq);
-
-  if index = PMM_INVALID_INDEX then
-  begin
-    Pmm_AllocatePageBelow4GB := nil;
-    Exit;
-  end;
-
-  Pmm_AllocatePageBelow4GB := Pointer(index * 4096);
-  MemSet(Pmm_AllocatePageBelow4GB, 0, 4096);
-end;
-
-{ Contiguous allocation for large blocks (framebuffer, TSS). Never falls
-  back to address 0 - returning nil must be handled by the caller, and
-  handing back the null page would fault the kernel instantly. }
-function Pmm_AllocateContiguousPages(count: QWord): Pointer;
-const
-  UIntMax: QWord = $FFFFFFFF;
-var
-  irq: Byte;
-  index: QWord;
-  result_: Pointer;
-  remaining: QWord;
-  chunk: Cardinal;
-  cursor: PByte;
-begin
-  if count = 0 then
-  begin
-    Pmm_AllocateContiguousPages := nil;
-    Exit;
-  end;
-
-  irq := Spinlock_AcquireSafe_Pas(@PmmLock);
-  index := PMM_AllocateContiguousIndex(count);
-  if (index <> PMM_INVALID_INDEX) and (Refs <> nil) then
-    for remaining := 0 to count - 1 do Refs[index + remaining] := 1;
-  Spinlock_ReleaseSafe_Pas(@PmmLock, irq);
-
-  if index = PMM_INVALID_INDEX then
-  begin
-    Pmm_AllocateContiguousPages := nil;
-    Exit;
-  end;
-
-  result_ := Pointer(index * 4096);
-
-  { Zero in bounded chunks: (count * 4096) can exceed 32 bits on very large
-    reservations, and MemSet's length is a Cardinal. The cursor advances as a
-    byte pointer so the arithmetic cannot overflow a QWord. }
-  remaining := count * 4096;
-  cursor := PByte(result_);
-  while remaining > 0 do
-  begin
-    if remaining > UIntMax then chunk := Cardinal(UIntMax)
-    else chunk := Cardinal(remaining);
-    MemSet(Pointer(cursor), 0, chunk);
-    Inc(cursor, chunk);
-    Dec(remaining, QWord(chunk));
-  end;
-
-  Pmm_AllocateContiguousPages := Pointer(index * 4096);
-end;
-
-procedure Pmm_FreePage(ptr: Pointer);
-var
-  irq: Byte;
-  addr: QWord;
-  index: QWord;
-  status: Byte;
-  doubleFree: Boolean;
-begin
-  if ptr = nil then Exit;
-
-  addr := QWord(PByte(ptr));
-
-  { Only page-aligned addresses are page descriptors. }
-  if (addr mod 4096) <> 0 then Exit;
-
-  index := addr div 4096;
-  doubleFree := False;
-
-  irq := Spinlock_AcquireSafe_Pas(@PmmLock);
-  if (Refs <> nil) and (index < TotalPages) then
-  begin
-    if Refs[index] > 1 then
-      Dec(Refs[index])                      { another owner remains }
-    else if Refs[index] = 1 then
-    begin
-      Refs[index] := 0;
-      PMM_FreePageByIndex(index);
-    end
-    else if PMM_TestBit(index) = 0 then
-      doubleFree := True                    { already free }
-    { else: reserved memory the allocator never handed out: not ours to free }
-  end
-  else
-  begin
-    status := PMM_FreePageByIndex(index);
-    doubleFree := status = 2;
-  end;
-  Spinlock_ReleaseSafe_Pas(@PmmLock, irq);
-
-  if doubleFree then
-  begin
-    Terminal_SetColor_Pas($00FF0000);
-    Terminal_Print_Pas(W('[!] PMM WARNING: Attempt to free unallocated page!'#13#10));
-  end;
-end;
-
-function Pmm_RefPage(ptr: Pointer): Boolean;
-var
-  irq: Byte;
-  index: QWord;
-begin
-  Pmm_RefPage := False;
-  if (ptr = nil) or ((QWord(ptr) mod 4096) <> 0) then Exit;
-  index := QWord(ptr) div 4096;
-  if (Refs = nil) or (index >= TotalPages) then Exit;
-  irq := Spinlock_AcquireSafe_Pas(@PmmLock);
-  if Refs[index] = 0 then
-    Pmm_RefPage := PMM_TestBit(index) = 1      { reserved: nothing to count }
-  else if Refs[index] < 255 then
-  begin
-    Inc(Refs[index]);
-    Pmm_RefPage := True;
-  end;
-  Spinlock_ReleaseSafe_Pas(@PmmLock, irq);
-end;
-
-function Pmm_RefCount(ptr: Pointer): Byte;
-begin
-  Pmm_RefCount := 0;
-  if (Refs <> nil) and (QWord(ptr) div 4096 < TotalPages) then
-    Pmm_RefCount := Refs[QWord(ptr) div 4096];
+  PMM_GetFreePages := MmFrame_FreeCount;
 end;
 
 procedure Pmm_Init(mapPtr: PByte; mapSize, descSize, largestFreeStart: QWord);
 const
   EFI_CONVENTIONAL = 7;
-  MAX_PHYS = QWord($100000000000);         { 256 TiB }
+  EFI_MMIO = 11;
+  EFI_MMIO_PORT = 12;
+  MAX_PHYS = QWord($100000000000);
   U64_MAX = QWord($FFFFFFFFFFFFFFFF);
 var
-  refsOffset, numEntries, i, j, maxPhysicalAddress, topAddress, totalPg, bitmapBytes: QWord;
-  bitmapPtr: PByte;
+  numEntries, i, nPages, startAddr, top, maxTop: QWord;
+  n: Cardinal;
   descPtr: PByte;
-  startPage, nPages, freePg, bitmapPages, bitmapStartPage: QWord;
-  descType: Cardinal;
+  t: Cardinal;
+  pinned: array[0..3] of QWord;
 begin
-  { EFI_MEMORY_DESCRIPTOR: Type u32 @0, PhysicalStart @8, NumberOfPages @24. }
   if (descSize = 0) or (mapSize < descSize) then Exit;
   numEntries := mapSize div descSize;
-
-  maxPhysicalAddress := 0;
+  maxTop := 0;
+  n := 0;
   for i := 0 to numEntries - 1 do
   begin
     descPtr := mapPtr + i * descSize;
+    t := PCardinal(descPtr)^;
+    startAddr := PQWord(descPtr + 8)^;
     nPages := PQWord(descPtr + 24)^;
-    startPage := PQWord(descPtr + 8)^;
-    if nPages > (U64_MAX - startPage) div 4096 then Continue;
-    topAddress := startPage + nPages * 4096;
-    if topAddress > maxPhysicalAddress then maxPhysicalAddress := topAddress;
+    if nPages > (U64_MAX - startAddr) div 4096 then Continue;
+    top := startAddr + nPages * 4096;
+    if top > maxTop then maxTop := top;
+    if (t = EFI_MMIO) or (t = EFI_MMIO_PORT) or (nPages = 0) or (n >= MAX_DESC) then Continue;
+    Regions[n * 3] := startAddr;
+    Regions[n * 3 + 1] := nPages;
+    if t = EFI_CONVENTIONAL then Regions[n * 3 + 2] := MMR_USABLE else Regions[n * 3 + 2] := MMR_RESERVED;
+    Inc(n);
   end;
+  if maxTop > MAX_PHYS then maxTop := MAX_PHYS;
+  LimitPages := maxTop div 4096;
+  { Trang 0 (bẫy null), trang 8-9 (trampoline SMP và hộp thư) không bao giờ được cấp. }
+  pinned[0] := 0; pinned[1] := 1; pinned[2] := 8; pinned[3] := 2;
+  MmFrame_Init(@Regions, n, @pinned, 2);
+end;
 
-  if maxPhysicalAddress > MAX_PHYS then maxPhysicalAddress := MAX_PHYS;
+function AllocLow(count: QWord): QWord;
+begin
+  { Thấp trước như PMM cũ: ưu tiên DMA32, hết mới sang vùng cao. }
+  AllocLow := MmFrame_Alloc(count, MMF_DMA32 or MMF_ZERO or MMF_KERNEL, MMK_KERNEL, 0);
+  if AllocLow = 0 then
+    AllocLow := MmFrame_Alloc(count, MMF_ZERO or MMF_KERNEL, MMK_KERNEL, 0);
+end;
 
-  totalPg := maxPhysicalAddress div 4096;
-  bitmapBytes := (totalPg + 7) div 8;
-  if bitmapBytes > U64_MAX div 4096 then bitmapBytes := U64_MAX div 4096;
-  if bitmapBytes = 0 then bitmapBytes := 1;
+function Pmm_AllocatePage: Pointer;
+begin
+  Pmm_AllocatePage := Pointer(AllocLow(1));
+end;
 
-  bitmapPtr := PByte(largestFreeStart);
-  { The reference counts follow the bitmap: one byte per page, 8-aligned. }
-  refsOffset := (bitmapBytes + 7) and not QWord(7);
-  if largestFreeStart + refsOffset + totalPg > maxPhysicalAddress then Exit;
-  for i := 0 to totalPg - 1 do PByte(largestFreeStart + refsOffset)[i] := 0;
+function Pmm_AllocatePageBelow4GB: Pointer;
+begin
+  Pmm_AllocatePageBelow4GB := Pointer(MmFrame_Alloc(1, MMF_DMA32 or MMF_ZERO or MMF_KERNEL, MMK_KERNEL, 0));
+end;
 
-  { Everything starts as used; free regions are cleared below. }
-  for i := 0 to bitmapBytes - 1 do bitmapPtr[i] := $FF;
+function Pmm_AllocateContiguousPages(count: QWord): Pointer;
+begin
+  Pmm_AllocateContiguousPages := Pointer(AllocLow(count));
+end;
 
-  PMM_SetState(bitmapPtr, totalPg, bitmapBytes, 0);
-  Refs := PByte(largestFreeStart + refsOffset);
-
-  freePg := 0;
-  for i := 0 to numEntries - 1 do
+procedure Pmm_FreePage(ptr: Pointer);
+var
+  r, o: Cardinal;
+  k: Byte;
+  rc: Integer;
+begin
+  rc := MmFrame_Info(QWord(ptr), r, k, o);
+  { Khung ngoài RAM hoặc RESERVED (thanh ghi thiết bị, firmware, ảnh kernel): tiến trình có thể map rồi "free" khi chết. Bỏ qua. }
+  if (rc = MM_E_BADADDR) or (rc = MM_E_RESERVED) then
   begin
-    descPtr := mapPtr + i * descSize;
-    descType := PCardinal(descPtr)^;
-    if descType <> EFI_CONVENTIONAL then Continue;
-
-    startPage := PQWord(descPtr + 8)^ div 4096;
-    nPages := PQWord(descPtr + 24)^;
-    if nPages > U64_MAX - startPage then nPages := U64_MAX - startPage;
-
-    j := 0;
-    while j < nPages do
+    Inc(LegacyIgnored);
+    if LegacyIgnored <= 16 then
     begin
-      if startPage + j < totalPg then PMM_ClearBit(startPage + j);
-      Inc(j);
+      MmPlat_Log('pmm: ignored free of non-RAM/reserved frame '); MmPlat_LogHex(QWord(ptr)); MmPlat_Log(#10);
     end;
-    Inc(freePg, nPages);
+    Exit;
   end;
+  MmFrame_Free(QWord(ptr));
+end;
 
-  { The bitmap itself occupies pages inside the region it describes. }
-  bitmapPages := (refsOffset + totalPg + 4095) div 4096;     { bitmap + counts }
-  bitmapStartPage := largestFreeStart div 4096;
-  for i := 0 to bitmapPages - 1 do
-    if bitmapStartPage + i < totalPg then
-    begin
-      PMM_SetBit(bitmapStartPage + i);
-      Dec(freePg);
-    end;
+function Pmm_RefPage(ptr: Pointer): Boolean;
+var
+  r, o: Cardinal;
+  k: Byte;
+  rc: Integer;
+begin
+  rc := MmFrame_Info(QWord(ptr), r, k, o);
+  if (rc = MM_E_BADADDR) or (rc = MM_E_RESERVED) then begin Pmm_RefPage := True; Exit; end;
+  Pmm_RefPage := MmFrame_Ref(QWord(ptr)) = MM_OK;
+end;
 
-  { Null page, and the SMP trampoline (page 8) and mailboxes (page 9). }
-  if PMM_TestBit(0) = 0 then begin PMM_SetBit(0); Dec(freePg); end;
-  if PMM_TestBit(8) = 0 then begin PMM_SetBit(8); Dec(freePg); end;
-  if PMM_TestBit(9) = 0 then begin PMM_SetBit(9); Dec(freePg); end;
+function Pmm_RefCount(ptr: Pointer): Byte;
+var
+  r, o: Cardinal;
+  k: Byte;
+begin
+  if MmFrame_Info(QWord(ptr), r, k, o) <> MM_OK then begin Pmm_RefCount := 0; Exit; end;
+  if r > 255 then Pmm_RefCount := 255 else Pmm_RefCount := Byte(r);
+end;
 
-  PMM_SetFreePages(freePg);
+function Pmm_DebugOn: Boolean;
+begin
+  Pmm_DebugOn := MmFrame_DebugOn;
+end;
+
+function Pmm_FrameIsFree(ptr: Pointer): Boolean;
+begin
+  Pmm_FrameIsFree := MmFrame_IsFree(QWord(ptr));
 end;
 
 end.

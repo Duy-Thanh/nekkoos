@@ -57,10 +57,14 @@ function Disp_AllocateHeap(threadId: Integer; numPages: QWord; isKing: Boolean):
 function Disp_SharedMemoryPipeline(callerId, targetPid: Integer; numPages: QWord;
   outTargetVAddr: PQWord): QWord;
 procedure Disp_ResetCursor;
+{ Syscall 117: the console server takes over the text screen. Maps the output
+  ring into the caller and returns its address; the second result is the text
+  cursor at that moment (x in the low half, y in the high half). 0 = refused. }
+procedure Disp_ConsoleAttach(callerId: Integer; ctx: PQWord);
 
 implementation
 
-uses console, libc, pmm, scheduler, kstate, syscall_security, terminal, arch_hal;
+uses console, kstring, libc, pmm, scheduler, kstate, syscall_security, terminal, arch_hal;
 
 const
   PAGE = HAL_PAGE_SIZE;
@@ -224,8 +228,11 @@ begin
 
   irq := Sched_AcquireSchedLockSafe;
   space := Sched_GetThreadAddrSpaceRaw(threadId);
+  { Only what AllocMem and friends handed out: never the program image, its
+    stack or anything else below the heap. }
   if (not Hal_AddressSpaceValid(space)) or (space <> Hal_CurrentAddressSpace) or
-     (va + pages * PAGE > Hal_UserVaMax) then
+     (va < Sched_GetThreadHeapStart(threadId)) or
+     (va + pages * PAGE > Sched_GetThreadHeapBase(threadId)) then
   begin
     Sched_ReleaseSchedLockSafe(irq);
     Exit;
@@ -486,11 +493,19 @@ var
   myVAddr, targetVAddr, targetPml4, myPml4, physAddr, currentPml4, p: QWord;
 begin
   Disp_SharedMemoryPipeline := 0;
-  if (targetPid < 0) or (targetPid >= Sched_GetThreadCount) or
-     (Sched_GetThreadActive(targetPid) = 0) then Exit;
+  if (targetPid < 0) or (targetPid >= Sched_GetThreadCount) then Exit;
   if (numPages = 0) or (numPages > 4096) then Exit;
 
   irq := Sched_AcquireSchedLockSafe;
+
+  { Look at the target only under the lock: a thread that ends takes its
+    address space down right after it stops being active, and mapping into a
+    space that is being freed writes into frames that may belong to others. }
+  if (Sched_GetThreadActive(targetPid) = 0) or (Sched_GetThreadActive(targetPid) = 4) then
+  begin
+    Sched_ReleaseSchedLockSafe(irq);
+    Exit;
+  end;
 
   myVAddr := Sched_GetThreadHeapBase(callerId);
   targetVAddr := Sched_GetThreadHeapBase(targetPid);
@@ -540,6 +555,64 @@ begin
 
   outTargetVAddr^ := targetVAddr;
   Disp_SharedMemoryPipeline := myVAddr;
+end;
+
+{ ── Syscall 117: console ring ────────────────────────────────────────────── }
+
+const
+  CON_RING_PAGES = 65;   { one header page + 64 pages of 512 entries }
+
+var
+  gConRing: QWord = 0;
+
+procedure Disp_ConsoleAttach(callerId: Integer; ctx: PQWord);
+var
+  irq: Boolean;
+  va, space, p, cx, cy: QWord;
+  cxc, cyc: Cardinal;
+begin
+  Ctx_SetRet(ctx, 0);
+  Ctx_SetRet2(ctx, 0);
+
+  { One server at a time. A dead holder clears this in the scheduler. }
+  if (kstate_ConsoleDaemonId <> 0) and (Cardinal(callerId) <> kstate_ConsoleDaemonId) then Exit;
+
+  if gConRing = 0 then
+  begin
+    gConRing := QWord(Pmm_AllocateContiguousPages(CON_RING_PAGES));
+    if gConRing = 0 then Exit;
+    MemSet(Pointer(gConRing), 0, CON_RING_PAGES * PAGE);
+  end;
+
+  irq := Sched_AcquireSchedLockSafe;
+  space := Sched_GetThreadAddrSpaceRaw(callerId);
+  if (not Hal_AddressSpaceValid(space)) or (space <> Hal_CurrentAddressSpace) then
+  begin
+    Sched_ReleaseSchedLockSafe(irq);
+    Exit;
+  end;
+  va := Sched_GetThreadHeapBase(callerId);
+  { The kernel keeps its own reference; the server's mapping adds one per page,
+    so the ring outlives a server that dies. }
+  for p := 0 to CON_RING_PAGES - 1 do
+    if Pmm_RefPage(Pointer(gConRing + p * PAGE)) then
+      Hal_MapPageIn(gConRing + p * PAGE, va + p * PAGE, HAL_MAP_USER_RW, space);
+  Sched_SetThreadVirtPages(callerId, Sched_GetThreadVirtPages(callerId) + CON_RING_PAGES);
+  Sched_SetThreadHeapBase(callerId, va + CON_RING_PAGES * PAGE + PAGE);
+  Sched_ReleaseSchedLockSafe(irq);
+
+  irq := Con_ScreenLockAcquire;
+  Terminal_GetCursor_Pas(cxc, cyc);
+  cx := cxc; cy := cyc;
+  Terminal_SetColor_Pas($0000FF00);
+  Terminal_Print_Pas(W('[+] Console server took over the screen.'#13#10));
+  kstate_ConsoleDaemonId := Cardinal(callerId);
+  Terminal_SetSink_Pas(Pointer(gConRing), (CON_RING_PAGES - 1) * 512);
+  Con_ReleaseShadowBuffer;
+  Con_ScreenLockRelease(irq);
+
+  Ctx_SetRet(ctx, va);
+  Ctx_SetRet2(ctx, cx or (cy shl 32));
 end;
 
 end.

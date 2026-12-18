@@ -42,6 +42,9 @@ procedure Terminal_SyncRect_Pas(startX, startY, rectWidth, rectHeight: Cardinal)
   cdecl; public name 'Terminal_SyncRect_Pas';
 procedure Terminal_GetCursor_Pas(out outX, outY: Cardinal);
   cdecl; public name 'Terminal_GetCursor_Pas';
+{ x86_64 only for now (console server): ARM64 keeps drawing in the kernel. }
+procedure Terminal_SetSink_Pas(base: Pointer; cap: QWord); cdecl;
+function Terminal_TakeWake_Pas: Byte; cdecl;
 procedure Terminal_SetCursor_Pas(aX, aY: Cardinal);
   cdecl; public name 'Terminal_SetCursor_Pas';
 
@@ -130,6 +133,15 @@ end;
 
 procedure Terminal_SetCursor_Pas(aX, aY: Cardinal); cdecl;
 begin
+end;
+
+procedure Terminal_SetSink_Pas(base: Pointer; cap: QWord); cdecl;
+begin
+end;
+
+function Terminal_TakeWake_Pas: Byte; cdecl;
+begin
+  Terminal_TakeWake_Pas := 0;
 end;
 
 end.

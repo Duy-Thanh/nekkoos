@@ -34,7 +34,7 @@ interface
 
 implementation
 
-uses arch_interface, arch_hal, io, kstring, libc, pmm, memmap_scan, heap,
+uses arch_interface, arch_hal, mm_platform, io, kstring, libc, pmm, memmap_scan, heap,
   ipc_kernel, prng, strandscheduler, scheduler, input_drv, program_loader, console, terminal, kstate, kernel_core, caps, boot_bundle;
 
 const
@@ -181,7 +181,7 @@ var
   dummyIsr: Pointer;
   i: Integer;
   acpiWaitStart, daemonWaitStart, elapsedTicks: QWord;
-  mouseDaemonId, newMouseId, oldMouseId, fatDaemonId, mouseRestarts: Integer;
+  mouseDaemonId, newMouseId, oldMouseId, fatDaemonId, powerId, kbdId, mouseRestarts: Integer;
   rType, rSender: Cardinal;
   rPayload: QWord;
   size: Cardinal;
@@ -216,6 +216,7 @@ begin
     totalPages, freePages, largestFreeStart, largestFreePages, maxPhysicalAddr);
 
   Pmm_Init(PByte(BI_Q(bootInfo, 32)), BI_Q(bootInfo, 40), BI_Q(bootInfo, 48), largestFreeStart);
+  MmPlat_SetCoreIdProvider(@Hal_CurrentCoreId);
 
   Hal_InitMemory(maxPhysicalAddr);
 
@@ -389,6 +390,25 @@ begin
 
     Io_Hlt;
   end;
+
+  { The keyboard server must be up before anything reads a key. It needs no
+    rights: the kernel reads the port and sends it the scancodes. }
+  kbdId := SpawnDaemon(W('KBD.EXE'), True, 3, 0);
+  if kbdId > 0 then kstate_KbdDaemonId := Cardinal(kbdId);
+
+  { Shutdown and reboot are sequenced by this server (see power_app.pas). }
+  powerId := SpawnDaemon(W('POWER.EXE'), False, 3,
+    CAP_POWER or CAP_IPC_PRIV or CAP_PROCINFO or CAP_KILL);
+  if powerId > 0 then kstate_PowerDaemonId := Cardinal(powerId);
+
+  SpawnDaemon(W('CLOCK.EXE'), False, 3, CAP_IOPORT);
+
+  { The console server takes over drawing text (see console_app.pas). Without
+    it the kernel keeps drawing, so it is not required. }
+  SpawnDaemon(W('CONSOLE.EXE'), False, 3, CAP_FRAMEBUFFER or CAP_BIGMEM or CAP_CONSOLE);
+
+  { PCI listing is a server of its own; nothing depends on it, so it is optional. }
+  SpawnDaemon(W('PCI.EXE'), False, 3, CAP_IOPORT);
 
   { The auth server is the only thread that may raise another to root. }
   SpawnDaemon(W('AUTH.EXE'), True, 3, CAP_AUTHORITY);

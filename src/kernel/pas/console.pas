@@ -41,6 +41,14 @@ procedure Con_RedirectOutput(newFb: PCardinal; newWidth, newHeight, newScanLine:
 function  Con_ScreenLockAcquire: Boolean;
 procedure Con_ScreenLockRelease(irqWasEnabled: Boolean);
 
+{ Wake the console server if text has arrived for it. Done on every screen-lock
+  release; callable on its own from the idle loop. }
+procedure Con_FlushWake;
+
+{ Give back the RAM copy of the screen made by Con_EnableShadowBuffer: once the
+  console server draws, nothing here reads it. Call with the screen lock held. }
+procedure Con_ReleaseShadowBuffer;
+
 procedure Con_SetColor(fg: Cardinal);
 procedure Con_Print(str: PWord);
 procedure Con_PrintHex(val: QWord);
@@ -60,7 +68,11 @@ procedure Con_SetBackbuffer(buf: PCardinal);
 
 implementation
 
-uses arch_interface, io, kstring, libc, pmm, serial, spinlock, terminal, scheduler;
+uses arch_interface, io, kstring, libc, pmm, serial, spinlock, terminal, scheduler,
+  kstate, ipc_kernel;
+
+const
+  CON_MSG_WAKE = $B401;
 
 var
   gFb: PCardinal = nil;
@@ -79,10 +91,33 @@ begin
   Spinlock_Acquire_Pas(@gScreenLock);
 end;
 
+procedure Con_ReleaseShadowBuffer;
+var
+  bb: PCardinal;
+  numPages, p: QWord;
+begin
+  if gBackbuffer = nil then Exit;
+  bb := gBackbuffer;
+  gBackbuffer := nil;
+  Terminal_SetBackbuffer_Pas(nil);
+  numPages := (QWord(gScanLine) * QWord(gHeight) * 4 + 4095) div 4096;
+  for p := 0 to numPages - 1 do Pmm_FreePage(Pointer(QWord(bb) + p * 4096));
+end;
+
+procedure Con_FlushWake;
+begin
+  if kstate_ConsoleDaemonId = 0 then Exit;
+  if Terminal_TakeWake_Pas = 0 then Exit;
+  { A full mailbox means the server has work queued and will drain the ring
+    when it gets to it, so a refused wake needs no retry. }
+  IpcK_Send(CON_MSG_WAKE, 0, kstate_ConsoleDaemonId, 0);
+end;
+
 procedure Con_ScreenLockRelease(irqWasEnabled: Boolean);
 begin
   Spinlock_Release_Pas(@gScreenLock);
   if irqWasEnabled then Io_EnableInterrupts;
+  Con_FlushWake;
 end;
 
 procedure Con_SetColor(fg: Cardinal);
@@ -225,6 +260,8 @@ procedure Con_RedirectOutput(newFb: PCardinal; newWidth, newHeight, newScanLine:
 var
   irq: Boolean;
 begin
+  { The console server owns the screen; there is nothing to redirect. }
+  if kstate_ConsoleDaemonId <> 0 then Exit;
   irq := Con_ScreenLockAcquire;
   if (newFb = nil) or (newWidth = 0) or (newHeight = 0) or (newScanLine = 0) or
      ((QWord(newFb) and 7) <> 0) then
