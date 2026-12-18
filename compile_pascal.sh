@@ -27,8 +27,8 @@ mod_src() {
 
 # caps.pas holds constants only: FPC emits no object for it, so it is not listed here
 # (or linked); units that `uses caps` compile it on demand.
-PASCAL_MODULES=(boot_bundle libc kstring kstate prng kerncrypto pmm heap strandscheduler ipc termfont terminal arch_interface fat16 fpc_runtime elf_loader program_loader syscall_security memmap_scan scheduler_dispatch acpi_parse proc_syscalls spinlock syscall_core syscall_dispatch kernel_main kernel_core scheduler ipc_kernel power console input_drv scancode pci io serial)
-ARCH_X86_64_MODULES=(interrupt_impl rtc timer_impl platform_impl gdt idt vmm pic pit apic ioapic platform_bootstrap interrupt_handlers smp syscall_impl hardware_checks arch_hal)
+PASCAL_MODULES=(boot_bundle libc kstring kstate prng kerncrypto mm_frame pmm heap strandscheduler ipc termfont terminal arch_interface fat16 fpc_runtime elf_loader program_loader syscall_security memmap_scan scheduler_dispatch acpi_parse proc_syscalls spinlock syscall_core syscall_dispatch kernel_main kernel_core scheduler ipc_kernel power console input_drv scancode pci io serial)
+ARCH_X86_64_MODULES=(mm_platform interrupt_impl rtc timer_impl platform_impl gdt idt vmm pic pit apic ioapic platform_bootstrap interrupt_handlers smp syscall_impl hardware_checks arch_hal)
 
 # The kernel is a static-PIE ELF64 (System V ABI): -Tlinux only picks the object
 # format and calling convention, nothing of the Linux RTL is linked. -Cg makes the

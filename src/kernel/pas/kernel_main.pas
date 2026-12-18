@@ -34,7 +34,7 @@ interface
 
 implementation
 
-uses arch_interface, arch_hal, io, kstring, libc, pmm, memmap_scan, heap,
+uses arch_interface, arch_hal, mm_platform, io, kstring, libc, pmm, memmap_scan, heap,
   ipc_kernel, prng, strandscheduler, scheduler, input_drv, program_loader, console, terminal, kstate, kernel_core, caps, boot_bundle;
 
 const
@@ -216,6 +216,7 @@ begin
     totalPages, freePages, largestFreeStart, largestFreePages, maxPhysicalAddr);
 
   Pmm_Init(PByte(BI_Q(bootInfo, 32)), BI_Q(bootInfo, 40), BI_Q(bootInfo, 48), largestFreeStart);
+  MmPlat_SetCoreIdProvider(@Hal_CurrentCoreId);
 
   Hal_InitMemory(maxPhysicalAddr);
 
