@@ -21,20 +21,21 @@ mod_src() {
         gdt|idt|vmm|rtc|apic|ioapic|pit|pic|smp|platform_bootstrap)
             echo "src/arch/x86_64/$1.pas" ;;
         power|input_drv|pci) echo "src/drivers/$1.pas" ;;
+        hv_vmx|hv_ept|hv_trace|hv_acpi|hv_main) echo "src/hv/$1.pas" ;;
         *)              echo "src/kernel/pas/$1.pas" ;;
     esac
 }
 
 # caps.pas holds constants only: FPC emits no object for it, so it is not listed here
 # (or linked); units that `uses caps` compile it on demand.
-PASCAL_MODULES=(boot_bundle libc kstring kstate prng kerncrypto mm_frame pmm heap strandscheduler ipc termfont terminal arch_interface fat16 fpc_runtime elf_loader program_loader syscall_security memmap_scan scheduler_dispatch acpi_parse proc_syscalls spinlock syscall_core syscall_dispatch kernel_main kernel_core scheduler ipc_kernel power console input_drv scancode pci io serial)
+PASCAL_MODULES=(boot_bundle libc kstring kstate prng kerncrypto mm_frame pmm hv_guest hv_ept hv_trace hv_acpi hv_main heap strandscheduler ipc termfont terminal arch_interface fat16 fpc_runtime elf_loader program_loader syscall_security memmap_scan scheduler_dispatch acpi_parse proc_syscalls spinlock syscall_core syscall_dispatch kernel_main kernel_core scheduler ipc_kernel power console input_drv scancode pci io serial)
 ARCH_X86_64_MODULES=(mm_platform interrupt_impl rtc timer_impl platform_impl gdt idt vmm pic pit apic ioapic platform_bootstrap interrupt_handlers smp syscall_impl hardware_checks arch_hal)
 
 # The kernel is a static-PIE ELF64 (System V ABI): -Tlinux only picks the object
 # format and calling convention, nothing of the Linux RTL is linked. -Cg makes the
 # code position independent so the boot loader can slide it (KASLR).
 KFLAGS=(-Tlinux -Px86_64 -O1 -CX -Cg -Ur -g- -Si -Sc
-        -Fusrc/kernel/pas -Fusrc/arch -Fusrc/arch/x86_64 -Fusrc/arch/hal -Fusrc/drivers
+        -Fusrc/kernel/pas -Fusrc/arch -Fusrc/arch/x86_64 -Fusrc/arch/hal -Fusrc/drivers -Fusrc/hv
         -FUbuild/kernel)
 mkdir -p build/kernel
 rm -f build/kernel/*.ppu build/kernel/*.o

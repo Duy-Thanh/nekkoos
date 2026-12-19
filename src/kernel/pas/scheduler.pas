@@ -209,6 +209,8 @@ uses
   libc, kstring, prng, kstate, pmm, arch_hal, ipc, terminal,
   scheduler_dispatch, caps;
 
+type TDebugHookFn = procedure(op, a, b, c: QWord); cdecl;
+
 { ── TThread — implementation only, no RTTI ──────────────────────────────── }
 type
   TThread = packed record
@@ -327,6 +329,7 @@ end;
 procedure PublishState; inline;
 begin
   kstate_Threads     := Pointer(St.Threads);
+  if kstate_DebugHook <> nil then TDebugHookFn(kstate_DebugHook)(4, QWord(St.Threads), SizeOf(TThread), 256);
   kstate_ThreadCount := St.ThreadCount;
 end;
 
@@ -903,6 +906,8 @@ begin
     end;
     stackTop := stackBase + SCHED_STACK_SLOTS;
     s.Threads[id].KernelStackTop := QWord(stackTop);
+    if kstate_DebugHook <> nil then
+      TDebugHookFn(kstate_DebugHook)(3, QWord(@s.Threads[id]), QWord(stackTop) - QWord(SCHED_STACK_PAGES) * 4096 + 1, QWord(stackTop));
   end
   else
   begin
@@ -1001,6 +1006,8 @@ begin
     end;
     kStackTop := kStackBase + SCHED_STACK_SLOTS;
     s.Threads[id].KernelStackTop := QWord(kStackTop);
+    if kstate_DebugHook <> nil then
+      TDebugHookFn(kstate_DebugHook)(3, QWord(@s.Threads[id]), QWord(kStackTop) - QWord(SCHED_STACK_PAGES) * 4096 + 1, QWord(kStackTop));
   end
   else
   begin

@@ -55,6 +55,10 @@ QEMU_ARGS = [
     "-monitor", f"unix:{MON_SOCK},server,nowait",
 ]
 
+# NEKKO_HV=1: chạy kernel làm guest của nekkohv (docs/design/hv.md); kết quả test phải giống hệt không HV.
+if os.environ.get("NEKKO_HV"):
+    QEMU_ARGS += ["-cpu", "host", "-fw_cfg", "name=opt/nekko_hv,string=1"]
+
 KEYMAP = {
     " ": "spc", "-": "minus", ".": "dot", ",": "comma", "/": "slash",
     ";": "semicolon", "'": "apostrophe", "[": "bracket_left",

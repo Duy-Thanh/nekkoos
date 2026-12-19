@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Kiểm kênh lệnh COM2 của nekkohv (opt/nekko_hvdebug): status/regs/trace/translate/dump/stop/go,
+và kênh phải KHÔNG hoạt động khi thiếu opt/nekko_hvdebug. Cần KVM lồng (-cpu host)."""
+import os, sys, time, socket, subprocess, re
+sys.path.insert(0, os.path.dirname(__file__))
+import smoke_test as st
+
+SOCK = os.path.join(os.path.dirname(st.SERIAL_LOG), 'hv-com2.sock')
+
+def start(debug):
+    st.cleanup(); open(st.SERIAL_LOG, 'wb').close()
+    try: os.remove(SOCK)
+    except OSError: pass
+    a = list(st.QEMU_ARGS) + ['-cpu', 'host', '-fw_cfg', 'name=opt/nekko_hv,string=1',
+                              '-serial', f'unix:{SOCK},server=on,wait=off']
+    if debug: a += ['-fw_cfg', 'name=opt/nekko_hvdebug,string=1']
+    p = subprocess.Popen(a, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(100):
+        if os.path.exists(SOCK): break
+        time.sleep(0.1)
+    return p
+
+def wait_login(t=60):
+    t0 = time.time()
+    while time.time() - t0 < t:
+        if 'Username:' in open(st.SERIAL_LOG, 'rb').read().decode('latin1'): return True
+        time.sleep(0.5)
+    return False
+
+def ask(s, cmd, wait=3.0):
+    s.sendall(cmd.encode() + b'\n')
+    buf = b''; t0 = time.time(); s.settimeout(0.5)
+    while time.time() - t0 < wait:
+        try:
+            d = s.recv(4096)
+            if not d: break
+            buf += d
+            if buf.rstrip().endswith(b'hv>') and time.time() - t0 > 0.3: break
+        except socket.timeout:
+            if buf.rstrip().endswith(b'hv>'): break
+    return buf.decode('latin1').replace('\r', '')
+
+def stop(p):
+    p.kill(); p.wait(); subprocess.run(['pkill', '-9', '-x', 'qemu-system-x86'])
+    for f in (SOCK, os.path.join(os.path.dirname(st.HDD), 'hdd.img.lock')):
+        try: os.remove(f)
+        except OSError: pass
+
+res = []
+def check(name, ok, info=''):
+    res.append(ok); print(('  [PASS] ' if ok else '  [FAIL] ') + name + (' - ' + info[:120].replace('\n', ' | ') if not ok else ''))
+
+p = start(True)
+try:
+    check('boot to login with debug channel', wait_login())
+    s = socket.socket(socket.AF_UNIX); s.connect(SOCK)
+    ask(s, '')
+    out = ask(s, 'help');       check('help', 'status' in out and 'translate' in out, out)
+    out = ask(s, 'status');     m = re.search(r'cores\s*:\s*0*([0-9A-F]+)', out)
+    check('status shows 2 cores and exits', m is not None and m.group(1) == '2' and 'exits' in out, out)
+    out = ask(s, 'regs');       check('regs', 'guest RIP' in out and 'guest CR3' in out, out)
+    out = ask(s, 'trace 8');    check('trace lists CR3 loads (reason 1C)', re.search(r'^0*1C ', out, re.M) is not None, out)
+    cr3 = re.search(r'guest CR3\s*:\s*([0-9A-F]+)', ask(s, 'regs'))
+    out = ask(s, 'translate 0x1000')
+    check('translate walks the guest tables', re.search(r'^L0*4 ', out, re.M) and ('phys' in out or 'not present' in out), out)
+    out = ask(s, 'dump 0x100000 16'); check('dump guest memory', '0000000000100000:' in out, out)
+    arena = re.search(r'arena base\s+([0-9A-F]+)', open(st.SERIAL_LOG, 'rb').read().decode('latin1'))
+    if arena:
+        out = ask(s, 'dump 0x%x 16' % int(arena.group(1), 16)); check('dump of HV memory refused', 'refused' in out, out)
+    out = ask(s, 'stop');       check('stop', 'stopped' in out, out)
+    time.sleep(1.5)
+    n1 = open(st.SERIAL_LOG, 'rb').read().decode('latin1').count('\n'); time.sleep(2)
+    n2 = open(st.SERIAL_LOG, 'rb').read().decode('latin1').count('\n')
+    out = ask(s, 'status');     check('status answers while stopped', 'stopped' in out, out)
+    out = ask(s, 'go');         check('go', 'running' in out, out)
+    out = ask(s, 'bogus');      check('unknown command', 'unknown' in out, out)
+finally:
+    stop(p)
+
+p = start(False)
+try:
+    ok = wait_login()
+    s = socket.socket(socket.AF_UNIX); s.connect(SOCK); s.settimeout(2)
+    s.sendall(b'status\n'); time.sleep(1.5)
+    try: d = s.recv(100)
+    except socket.timeout: d = b''
+    check('boot + channel silent without opt/nekko_hvdebug', ok and d == b'', repr(d))
+finally:
+    stop(p)
+print(f'  {sum(res)}/{len(res)} passed')
+sys.exit(0 if all(res) else 1)

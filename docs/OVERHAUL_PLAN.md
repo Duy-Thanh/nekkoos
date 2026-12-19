@@ -158,6 +158,24 @@ Fuzz syscall (tham số/con trỏ ngẫu nhiên: kernel không panic, tiến tr�
 
 ---
 
+## 3b. Track H: hypervisor mỏng làm kính lúp (chen ngang theo yêu cầu 2026-12-18)
+
+**Ý tưởng:** một hypervisor rất nhỏ nạp trước kernel khi phần cứng hỗ trợ ảo hoá; kernel chạy làm guest của nó. Phần cứng không hỗ trợ thì kernel chạy trần như hiện nay (không phụ thuộc HV). Chạy trong QEMU (nested KVM, máy này có VT-x và `nested=Y`) rồi sau này trên máy thật. QEMU cho thấy phần cứng đang làm gì, HV cho thấy bên trong kernel từ phía dưới.
+
+**Giá trị:** (1) gỡ lỗi: bắt ghi vào ô `Rsp` của thread/bảng trang bằng EPT, ghi vết ngắt/lỗi/chuyển ngữ cảnh ngoài kernel nên không đổi timing của kernel; (2) bảo mật: bảo vệ bộ nhớ mã/bảng trang kernel bằng EPT chỉ-đọc, kiểm chứng; (3) tương tác: kênh điều khiển/quan sát từ ngoài.
+**Ràng buộc:** nhỏ và kiểm chứng được (bề mặt tấn công mới); không bao giờ là điều kiện để kernel chạy; HV và kernel không dùng chung mã trạng thái.
+
+| Bước | Nội dung | Cần |
+|---|---|---|
+| H0 | Công cụ QEMU: `rr` record/replay, gdbstub + watchpoint lên `Rsp`, `-d int,cpu_reset`, soak giữ lại trạng thái khi bắt lỗi | không (làm ngay) |
+| H1 | Đặc tả HV: mô hình guest, VM-exit tối thiểu, EPT, giao diện quan sát, nạp từ bootloader | H0 |
+| H2 | HV x86 tối thiểu (VT-x): chạy kernel làm guest, passthrough, ghi vết VM-exit | H1 |
+| H3 | Watchpoint EPT + kênh debug (đọc bộ nhớ guest, dừng-và-dump) | H2 |
+| H4 | Bảo vệ (EPT chỉ-đọc cho mã/bảng trang kernel) | H3 + R2 |
+| H5 | ARM64 EL2 / RISC-V H | R9 |
+
+H0 làm trước và độc lập với R-series. H1–H3 chen vào lúc nào không chặn R2; đặc tả R5 cần kết quả H0/H3 để giải lỗi ngữ cảnh 1/50 (xem AGENTS.md §15.5).
+
 ## 4. Thứ tự và cổng
 
 ```

@@ -236,6 +236,13 @@ begin
     PQWord(pdpt)[pdptIndex] := QWord(newTable) or ENTRY_TABLE;
   end;
 
+  { Một lá 1 GiB đã phủ địa chỉ này: không có bảng con để ghi (ghi vào đó là ghi đè RAM thật). }
+  if (PQWord(pdpt)[pdptIndex] and ENTRY_HUGE) <> 0 then
+  begin
+    Spinlock_ReleaseSafe_Pas(@Vmm_Lock, irq);
+    Exit;
+  end;
+
   pd := EntryToPtr(PQWord(pdpt)[pdptIndex]);
   if pd = nil then
   begin
@@ -341,6 +348,14 @@ begin
       Exit;
     end;
     PQWord(pd)[pdIndex] := QWord(newTable) or (flags and $FFF) or ENTRY_TABLE;
+  end;
+
+  { Lá 2 MiB (PS=1) đã phủ địa chỉ này (vd. ánh xạ đồng nhất của kernel): entry không trỏ tới bảng trang,
+    mà là địa chỉ của chính 2 MiB RAM đó. Lỗi cũ: coi nó là bảng rồi ghi PTE vào RAM thật. }
+  if ((PQWord(pd)[pdIndex] and ENTRY_PRESENT) <> 0) and ((PQWord(pd)[pdIndex] and ENTRY_HUGE) <> 0) then
+  begin
+    Spinlock_ReleaseSafe_Pas(@Vmm_Lock, irq);
+    Exit;
   end;
 
   pt := EntryToPtr(PQWord(pd)[pdIndex]);

@@ -38,6 +38,7 @@ const
   pinned: mảng QWord, mỗi mục 2 phần tử [pfn đầu, số khung]: giữ RESERVED dù nằm trong vùng USABLE.
   Các vùng không được chồng nhau, trừ vùng RESERVED đè lên USABLE (RESERVED thắng). }
 procedure MmFrame_Init(regions: Pointer; count: Cardinal; pinned: Pointer; pinnedCount: Cardinal);
+procedure MmFrame_DumpTrace;
 function  MmFrame_Alloc(pages: QWord; flags: Cardinal; kind: Byte; owner: Cardinal): QWord;
 function  MmFrame_Free(phys: QWord): Integer;
 function  MmFrame_Ref(phys: QWord): Integer;
@@ -128,6 +129,9 @@ begin
 end;
 
 procedure DumpTrace;
+begin MmFrame_DumpTrace; end;
+
+procedure MmFrame_DumpTrace;
 var i, n, idx: QWord;
 begin
   MmPlat_Log(#10'mm_frame: 256 thao tac gan nhat (cu -> moi)'#10);

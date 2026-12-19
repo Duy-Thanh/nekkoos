@@ -50,3 +50,4 @@ build/asm/ppas.sh
 __pycache__/
 *.pyc
 BUNDLE.BIN
+test/soak/hunt/

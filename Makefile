@@ -17,6 +17,7 @@ test:
 	python3 test/automation/bundle_test.py
 	python3 test/automation/mouse_test.py
 	python3 test/automation/console_test.py
+	python3 test/automation/hv_debug_test.py
 
 verify:
 	./verify_pascal_link.sh

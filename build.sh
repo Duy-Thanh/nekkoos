@@ -17,7 +17,7 @@ mkdir -p "$BUILD_BAK"
 
 shopt -s nullglob
 STAGED=""
-for f in *.exe *.efi *.obj *.bin *.map hdd.img Kernel.exe.mui pubkey.bin; do
+for f in *.exe *.efi *.obj *.bin *.map hdd.img Kernel.exe.mui HV.EXE.mui pubkey.bin; do
     [ -e "$f" ] || continue
     mv "$f" "$BUILD_BAK/" && STAGED="$STAGED $f"
 done
@@ -68,6 +68,9 @@ echo "[1.2/4] Dang build Pascal modules..."
 echo "[1.5/4] Dang build Kernel (Vi vua) & Apps Ring 3 truoc..."
 
 nasm -f elf64 src/arch/x86_64/Hardware.asm -o build/kernel/Hardware.o
+nasm -f bin src/hv/hv_ap_tramp.asm -o build/kernel/hv_ap.bin
+nasm -f elf64 src/hv/hv_x86.asm -o build/kernel/hv_x86.o
+nasm -f elf64 src/hv/hv_guest.asm -o build/kernel/hv_guest_asm.o
 nasm -f win64 src/boot/boot_io.asm -o boot_io.obj
 # nasm -f bin src/app.asm -o app.bin
 nasm -f bin src/arch/x86_64/smp_x86.asm -o smp.bin
@@ -76,10 +79,16 @@ nasm -f bin src/arch/x86_64/smp_x86.asm -o smp.bin
 # Kernel.exe is a static-PIE ELF64, pure Pascal + NASM, linked by ld.lld alone. The
 # boot loader copies its PT_LOAD segments to a random base and applies the
 # R_X86_64_RELATIVE entries (KASLR), then calls the ELF entry point (KernelMain).
-KERNEL_OBJS="build/kernel/boot_bundle.o build/kernel/libc.o build/kernel/prng.o build/kernel/kerncrypto.o build/kernel/mm_frame.o build/kernel/mm_platform.o build/kernel/pmm.o build/kernel/heap.o build/kernel/strandscheduler.o build/kernel/ipc.o build/kernel/termfont.o build/kernel/terminal.o build/kernel/arch_interface.o build/kernel/interrupt_impl.o build/kernel/timer_impl.o build/kernel/platform_impl.o build/kernel/rtc.o build/kernel/fat16.o build/kernel/fpc_runtime.o build/kernel/elf_loader.o build/kernel/program_loader.o build/kernel/syscall_security.o build/kernel/memmap_scan.o build/kernel/scheduler_dispatch.o build/kernel/proc_syscalls.o build/kernel/spinlock.o build/kernel/syscall_core.o build/kernel/syscall_dispatch.o build/kernel/kernel_main.o build/kernel/kernel_core.o build/kernel/scheduler.o build/kernel/ipc_kernel.o build/kernel/power.o build/kernel/console.o build/kernel/input_drv.o build/kernel/scancode.o build/kernel/pci.o build/kernel/kstring.o build/kernel/kstate.o build/kernel/io.o build/kernel/serial.o build/kernel/gdt.o build/kernel/idt.o build/kernel/vmm.o build/kernel/pic.o build/kernel/pit.o build/kernel/apic.o build/kernel/ioapic.o build/kernel/platform_bootstrap.o build/kernel/interrupt_handlers.o build/kernel/smp.o build/kernel/arch_hal.o build/kernel/syscall_impl.o build/kernel/hardware_checks.o"
+KERNEL_OBJS="build/kernel/boot_bundle.o build/kernel/libc.o build/kernel/prng.o build/kernel/kerncrypto.o build/kernel/mm_frame.o build/kernel/mm_platform.o build/kernel/pmm.o build/kernel/hv_guest.o build/kernel/heap.o build/kernel/strandscheduler.o build/kernel/ipc.o build/kernel/termfont.o build/kernel/terminal.o build/kernel/arch_interface.o build/kernel/interrupt_impl.o build/kernel/timer_impl.o build/kernel/platform_impl.o build/kernel/rtc.o build/kernel/fat16.o build/kernel/fpc_runtime.o build/kernel/elf_loader.o build/kernel/program_loader.o build/kernel/syscall_security.o build/kernel/memmap_scan.o build/kernel/scheduler_dispatch.o build/kernel/proc_syscalls.o build/kernel/spinlock.o build/kernel/syscall_core.o build/kernel/syscall_dispatch.o build/kernel/kernel_main.o build/kernel/kernel_core.o build/kernel/scheduler.o build/kernel/ipc_kernel.o build/kernel/power.o build/kernel/console.o build/kernel/input_drv.o build/kernel/scancode.o build/kernel/pci.o build/kernel/kstring.o build/kernel/kstate.o build/kernel/io.o build/kernel/serial.o build/kernel/gdt.o build/kernel/idt.o build/kernel/vmm.o build/kernel/pic.o build/kernel/pit.o build/kernel/apic.o build/kernel/ioapic.o build/kernel/platform_bootstrap.o build/kernel/interrupt_handlers.o build/kernel/smp.o build/kernel/arch_hal.o build/kernel/syscall_impl.o build/kernel/hardware_checks.o"
 "$LD_ELF" -static -pie --no-dynamic-linker -nostdlib --build-id=none -e KernelMain \
     -z max-page-size=4096 -z separate-loadable-segments -z norelro -z noexecstack \
-    --image-base=0 -o Kernel.exe build/kernel/Hardware.o $KERNEL_OBJS
+    --image-base=0 -o Kernel.exe build/kernel/Hardware.o build/kernel/hv_guest_asm.o $KERNEL_OBJS
+
+# HV.EXE: the hypervisor, its own static-PIE ELF (no kernel code inside); the boot loader loads and verifies it
+# before the kernel and hides it from the kernel with EPT. Optional at run time (needs fw_cfg opt/nekko_hv).
+"$LD_ELF" -static -pie --no-dynamic-linker -nostdlib --build-id=none -e HvEntry \
+    -z max-page-size=4096 -z separate-loadable-segments -z norelro -z noexecstack \
+    --image-base=0 -o HV.EXE build/kernel/hv_x86.o build/kernel/hv_ept.o build/kernel/hv_acpi.o build/kernel/hv_trace.o build/kernel/hv_main.o
 
 # ATA_Driver is Pascal - see LINK_APP below.
 # FAT16_Driver is Pascal - see LINK_APP below.
@@ -163,6 +172,7 @@ openssl rsa -in private.pem -modulus -noout | cut -d'=' -f2 | xxd -r -p > pubkey
 
 # Sign Kernel
 openssl dgst -sha256 -sign private.pem -out Kernel.exe.mui Kernel.exe
+openssl dgst -sha256 -sign private.pem -out HV.EXE.mui HV.EXE
 
 # Inject the 256-byte public key into src/boot/boot.pas (the declaration must keep
 # its trailing { INJECT_PUBKEY } marker; Pascal hex literals use $, not 0x).
@@ -220,6 +230,8 @@ mcopy -i hdd.img sudoers ::/ETC/SUDOERS
 mcopy -i hdd.img efi/boot/bootx64.efi ::/EFI/BOOT/
 mcopy -i hdd.img Kernel.exe ::/
 mcopy -i hdd.img Kernel.exe.mui ::/
+mcopy -i hdd.img HV.EXE ::/
+mcopy -i hdd.img HV.EXE.mui ::/
 mcopy -i hdd.img BUNDLE.BIN ::/
 mcopy -i hdd.img acpi.exe ::/
 mcopy -i hdd.img Auth.exe ::/
