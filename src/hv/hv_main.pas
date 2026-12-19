@@ -32,13 +32,19 @@ const
 const
   MAX_WATCH = 512;
   HC_BASE = $4E4B0000;            { VMCALL: rax = HC_BASE + op; op 3 = watch(gpa, lo, hi), op 4 = bảng thread(base, stride, count) }
+  HC_ANNOTATE = HC_BASE + 1;
+  HC_REGION = HC_BASE + 2;
   HC_WATCH = HC_BASE + 3;
+  MAX_REGIONS = 512;
   HC_THREADS = HC_BASE + 4;
   MAX_FLIGHT_DUMPS = 4;
   PROC_MTF = QWord(1) shl 27;      { monitor trap flag (bit 27; bit 15 là CR3-load exiting) }
 
 var
   WGpa, WLo, WHi, WOld: array[0..MAX_WATCH - 1] of QWord;
+  RKind: array[0..MAX_REGIONS - 1] of Cardinal;
+  RBase, RLen: array[0..MAX_REGIONS - 1] of QWord;
+  RCount: Integer = 0;
   WCount: Integer = 0;
   MtfOk: Boolean = False;
   WatchOn: Boolean = False;
@@ -698,14 +704,87 @@ const
   REGMAP: array[0..15] of Integer = (0, 1, 2, 3, -1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14);
 
 { Hộp đen: trạng thái guest, 48 lần chuyển CR3/ngoại lệ gần nhất, và 64 byte đầu của mọi ô thread đang sống. }
+{ Bộ nhớ vật lý của guest có được đọc không: không phải ảnh hay vùng của HV. }
+function GuestReadable(pa, len: QWord): Boolean;
+begin
+  GuestReadable := not (((pa < ArenaBase + ArenaBytes) and (pa + len > ArenaBase)) or
+                        ((pa < Params[1] + Params[2]) and (pa + len > Params[1])));
+end;
+
+{ Vùng do kernel khai (hypercall 2): kind 1 = ngăn xếp kernel. Chỉ để HV giải thích địa chỉ; có thể cũ nếu ngăn xếp đã được trả. }
+procedure RegionAdd(kind, base, len: QWord);
+var i: Integer;
+begin
+  if (len = 0) or (kind = 0) or (not GuestReadable(base, len)) then Exit;
+  for i := 0 to RCount - 1 do
+    if RBase[i] = base then begin RKind[i] := Cardinal(kind); RLen[i] := len; Exit; end;
+  if RCount >= MAX_REGIONS then Exit;
+  RKind[RCount] := Cardinal(kind); RBase[RCount] := base; RLen[RCount] := len;
+  Inc(RCount);
+end;
+
+procedure PrintClass(label_: PChar; addr: QWord);
+var i: Integer;
+begin
+  PutS(label_); PutHex(addr);
+  for i := 0 to RCount - 1 do
+    if (addr >= RBase[i]) and (addr < RBase[i] + RLen[i]) then
+    begin
+      PutS('  in region #'); PutHex(i); PutS(' kind '); PutHex(RKind[i]);
+      if RKind[i] = 1 then PutS(' (kernel stack)');
+      PutS(' ['); PutHex(RBase[i]); Out(32); PutHex(RLen[i]); PutS(']');
+      Break;
+    end;
+  PutS(#10);
+end;
+
+{ Ghi chú của kernel (hypercall 1): đọc tối đa 32 byte từ ptr (ánh xạ đồng nhất), ghi vào vòng vết theo khúc 8 byte. }
+procedure Annotate(ptr, len: QWord);
+var i: Integer; chunk: QWord; j: QWord; b: Byte; n: Integer;
+begin
+  if (len = 0) or (len > 32) or (not GuestReadable(ptr, len)) then Exit;
+  n := Integer((len + 7) div 8);
+  { ghi từ khúc cuối về khúc đầu: danh sách "mới nhất trước" đọc ra đúng thứ tự chữ }
+  for i := n - 1 downto 0 do
+  begin
+    chunk := 0;
+    for j := 0 to 7 do
+    begin
+      b := 0;
+      if QWord(i) * 8 + j < len then b := PByte(ptr)[QWord(i) * 8 + j];
+      chunk := chunk or (QWord(b) shl (8 * j));
+    end;
+    TraceAdd($3000, Q(V_G_RIP), chunk);
+  end;
+end;
+
+procedure PrintThreads;
+var j: QWord; i: Cardinal; p: PQWord;
+begin
+  PutKV('thread table @ ', ThrBase); PutKV('stride        ', ThrStride); PutKV('slots         ', ThrCount);
+  if (ThrBase = 0) or (ThrStride = 0) or (ThrCount > 4096) then Exit;
+  if not GuestReadable(ThrBase, ThrStride * ThrCount) then begin PutS('table inside HV memory?!'#10); Exit; end;
+  PutS('slot: Rsp active.. q2 q3 q4 q5=KStackTop q6=AddrSpace'#10);
+  for j := 0 to ThrCount - 1 do
+  begin
+    p := PQWord(ThrBase + j * ThrStride);
+    if PByte(p)[8] <> 0 then
+    begin
+      PutHex(j); PutS(': ');
+      for i := 0 to 6 do begin PutHex(p[i]); Out(32); end;
+      PutS(#10);
+    end;
+  end;
+end;
+
 procedure FlightDump(frame: PQWord; title: PChar; vec: QWord);
-var i: Cardinal; j: QWord; tsc, rip, arg: QWord; core, reason: Word; p: PQWord;
+var i: Cardinal; tsc, rip, arg: QWord; core, reason: Word;
 begin
   PutS(#10'=== HV flight dump: '); PutS(title); PutS(' ==='#10);
   PutKV('vector       : ', vec);
   PutKV('fault addr   : ', Q(V_QUAL));
   PutKV('error code   : ', Q(V_EXIT_INTERR));
-  PutKV('guest RIP    : ', Q(V_G_RIP)); PutKV('guest RSP    : ', Q(V_G_RSP));
+  PrintClass('guest RIP    : ', Q(V_G_RIP)); PrintClass('guest RSP    : ', Q(V_G_RSP));
   PutKV('guest CR3    : ', Q(V_G_CR3)); PutKV('guest CS     : ', Q(V_GUEST_SEL + 2));
   PutKV('RAX          : ', frame[0]); PutKV('RCX          : ', frame[1]); PutKV('RDX          : ', frame[2]);
   PutKV('RBX          : ', frame[3]); PutKV('RBP          : ', frame[4]); PutKV('RSI          : ', frame[5]);
@@ -714,20 +793,7 @@ begin
   for i := 0 to 47 do
     if Trace_Get(i, tsc, core, reason, rip, arg) then
     begin PutHex(reason); Out(32); PutHex(rip); Out(32); PutHex(arg); Out(32); PutHex(tsc); PutS(#10); end;
-  if (ThrBase <> 0) and (ThrStride <> 0) then
-  begin
-    PutS('thread table (slot: q0=Rsp q1=flags q2 q3 q4 q5=KStackTop q6=AddrSpace):'#10);
-    for j := 0 to ThrCount - 1 do
-    begin
-      p := PQWord(ThrBase + j * ThrStride);
-      if (PByte(p)[8] <> 0) then
-      begin
-        PutHex(j); PutS(': ');
-        for i := 0 to 6 do begin PutHex(p[i]); Out(32); end;
-        PutS(#10);
-      end;
-    end;
-  end;
+  PrintThreads;
 end;
 
 procedure Skip(len: QWord);
@@ -770,12 +836,6 @@ begin
   IsCmd := (w[i] = #0) and ((i = RxLen) or (RxBuf[i] = 32));
 end;
 
-{ Bộ nhớ vật lý của guest có được đọc không: không phải ảnh hay vùng của HV. }
-function GuestReadable(pa, len: QWord): Boolean;
-begin
-  GuestReadable := not (((pa < ArenaBase + ArenaBytes) and (pa + len > ArenaBase)) or
-                        ((pa < Params[1] + Params[2]) and (pa + len > Params[1])));
-end;
 
 { Dịch địa chỉ ảo của guest bằng CR3 hiện tại; in từng tầng. }
 procedure CmdTranslate(va: QWord);
@@ -818,7 +878,7 @@ begin
   if RxLen = 0 then Exit;
   pos := 0;
   if IsCmd('help') then
-    PutS('status | regs | trace [n] | translate <va> | dump <pa> [len] | stop | go'#10)
+    PutS('status | regs | trace [n] | notes | threads | regions | translate <va> | dump <pa> [len] | stop | go'#10)
   else if IsCmd('status') then
   begin
     PutKV('cores        : ', NCores); PutKV('exits        : ', TotalExits);
@@ -828,7 +888,7 @@ begin
   else if IsCmd('regs') then
   begin
     PutKV('core         : ', Hv_CoreIdx);
-    PutKV('guest RIP    : ', Q(V_G_RIP)); PutKV('guest RSP    : ', Q(V_G_RSP)); PutKV('guest RFLAGS : ', Q(V_G_RFLAGS));
+    PrintClass('guest RIP    : ', Q(V_G_RIP)); PrintClass('guest RSP    : ', Q(V_G_RSP)); PutKV('guest RFLAGS : ', Q(V_G_RFLAGS));
     PutKV('guest CR0    : ', Q(V_G_CR0)); PutKV('guest CR3    : ', Q(V_G_CR3)); PutKV('guest CR4    : ', Q(V_G_CR4));
     PutKV('guest EFER   : ', Q(V_G_EFER)); PutKV('guest CS     : ', Q(V_GUEST_SEL + 2));
     PutKV('(GPRs are those of the exit that polled the channel)', 0);
@@ -843,7 +903,11 @@ begin
     PutS('reason rip arg tsc core (newest first)'#10);
     for k := 0 to Integer(a) - 1 do
       if Trace_Get(k, tsc, core, reason, rip, arg) then
-      begin PutHex(reason); Out(32); PutHex(rip); Out(32); PutHex(arg); Out(32); PutHex(tsc); Out(32); PutHex(core); PutS(#10); end;
+      begin
+        PutHex(reason); Out(32); PutHex(rip); Out(32); PutHex(arg); Out(32); PutHex(tsc); Out(32); PutHex(core);
+        if reason = $3000 then begin PutS('  note "'); for pos := 0 to 7 do if ((arg shr (8 * pos)) and $FF) >= 32 then Out(Byte((arg shr (8 * pos)) and $FF)); PutS('"'); end;
+        PutS(#10);
+      end;
   end
   else if IsCmd('translate') then
   begin
@@ -852,6 +916,23 @@ begin
   else if IsCmd('dump') then
   begin
     pos := 4; if ParseHex(pos, a) then begin if not ParseHex(pos, b) then b := 64; CmdDump(a, b); end else PutS('usage: dump <pa> [len]'#10);
+  end
+  else if IsCmd('threads') then PrintThreads
+  else if IsCmd('notes') then
+  begin
+    b := 0;
+    for a := 0 to Trace_Capacity - 1 do
+      if Trace_Get(a, tsc, core, reason, rip, arg) and (reason = $3000) and (b < 64) then
+      begin
+        Inc(b); PutS('note "');
+        for pos := 0 to 7 do if ((arg shr (8 * pos)) and $FF) >= 32 then Out(Byte((arg shr (8 * pos)) and $FF));
+        PutS('"'#10);
+      end;
+  end
+  else if IsCmd('regions') then
+  begin
+    PutKV('regions      : ', RCount);
+    for k := 0 to RCount - 1 do begin PutHex(k); PutS(': kind '); PutHex(RKind[k]); Out(32); PutHex(RBase[k]); Out(32); PutHex(RLen[k]); PutS(#10); end;
   end
   else if IsCmd('stop') then begin Stopped := True; PutS('stopped: every core parks at its next timer exit (go resumes)'#10); end
   else if IsCmd('go') then begin Stopped := False; PutS('running'#10); end
@@ -887,7 +968,7 @@ var
   c: array[0..3] of Cardinal;
 begin
   reason := Q(V_EXIT_REASON);
-  if ((reason and $FFFF) <> 0) and ((reason and $FFFF) <> 28) then   { 0 và 28 tự ghi mục riêng, có thêm thông tin }
+  if ((reason and $FFFF) <> 0) and ((reason and $FFFF) <> 28) and ((reason and $FFFF) <> 52) then   { 52 (đồng hồ thăm dò COM2) sẽ làm ngập vòng ghi }   { 0 và 28 tự ghi mục riêng, có thêm thông tin }
     TraceAdd(Word(reason and $FFFF), Q(V_G_RIP), Q(V_QUAL));
   LastReason := reason;
   Inc(TotalExits);
@@ -935,6 +1016,8 @@ begin
     13: begin Hv_Wbinvd; Skip(0); end;                { INVD -> WBINVD (an toàn hơn) }
     18: begin                          { VMCALL: hypercall }
       if frame[0] = HC_WATCH then begin if WatchOn then WatchAdd(frame[6], frame[5], frame[2]); frame[0] := 0; end
+      else if frame[0] = HC_ANNOTATE then begin Annotate(frame[6], frame[5]); frame[0] := 0; end
+      else if frame[0] = HC_REGION then begin RegionAdd(frame[6], frame[5], frame[2]); frame[0] := 0; end
       else if frame[0] = HC_THREADS then begin ThrBase := frame[6]; ThrStride := frame[5]; ThrCount := frame[2]; frame[0] := 0; end
       else frame[0] := QWord($FFFFFFFFFFFFFFFF);
       Skip(0);
