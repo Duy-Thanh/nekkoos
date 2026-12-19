@@ -47,6 +47,16 @@ def stop(p):
         except OSError: pass
 
 res = []
+def run_hvtest():
+    """Chạy hvtest.exe và chờ nó báo sẵn sàng, đo trên log từ mốc trước lệnh."""
+    off = os.path.getsize(st.SERIAL_LOG)
+    st.type_text('run hvtest.exe\n')
+    for _ in range(60):
+        if 'hvtest ready' in st.tail_since_bytes(off): return True
+        time.sleep(0.5)
+    return False
+
+
 def check(name, ok, info=''):
     ok = bool(ok); res.append(ok); print(('  [PASS] ' if ok else '  [FAIL] ') + name + (' - ' + info[:120].replace('\n', ' | ') if not ok else ''))
 
@@ -93,13 +103,17 @@ try:
     alive = st.wait_for(r'root@nekkoOS#', timeout=20, window=600)
     check('system still alive after the injected fault', alive, open(st.SERIAL_LOG, 'rb').read().decode('latin1')[-400:])
     # COM2 bị giấu khỏi guest
-    st.type_text('run hvtest.exe\n'); st.wait_for(r'hvtest ready', timeout=20, window=60); st.type_text('p')
+    check('hvtest started', run_hvtest()); st.type_text('p')
     check('COM2 is hidden from the guest (reads 0xFF)', st.wait_for(r'hvtest: PORT HIDDEN', timeout=15, window=200))
     # guest đọc bộ nhớ của HV: bị chặn, HV báo và tiêm #GP, hệ thống còn sống
     arena = re.search(r'arena base\s+([0-9A-F]{16})', open(st.SERIAL_LOG, 'rb').read().decode('latin1'))
     st.type_text('\n'); time.sleep(1)
-    st.type_text('run hvtest.exe\n'); st.wait_for(r'hvtest ready', timeout=20, window=60); st.type_text('m' + arena.group(1)[8:].lower())
-    time.sleep(4)
+    check('hvtest started', run_hvtest()); st.type_text('m' + arena.group(1)[8:].lower())
+    for _ in range(40):
+        log = open(st.SERIAL_LOG, 'rb').read().decode('latin1')
+        if 'guest touched HV memory' in log and 'stack at RSP' in log.split('guest touched HV memory')[-1] and 'EXCEPTION 0x0D' in log.split('guest touched HV memory')[-1]: break
+        time.sleep(0.5)
+    time.sleep(1)
     log = open(st.SERIAL_LOG, 'rb').read().decode('latin1')
     check('guest read of HV memory is refused and reported', 'guest touched HV memory' in log and 'hvtest: MEM READ' not in log, log[-300:])
     st.type_text('\n'); time.sleep(1)
@@ -123,7 +137,7 @@ try:
     check('boot + channel silent without opt/nekko_hvdebug', ok and d == b'', repr(d))
     time.sleep(3); st.type_text('root\n'); st.wait_for(r'Password:', timeout=20, window=200)
     st.type_text('nekko123\n'); st.wait_for(r'root@nekkoOS#', timeout=25, window=400)
-    st.type_text('run hvtest.exe\n'); st.wait_for(r'hvtest ready', timeout=20, window=60); st.type_text('p')
+    check('hvtest started', run_hvtest()); st.type_text('p')
     check('without the debug channel COM2 is not hidden', st.wait_for(r'hvtest: PORT VISIBLE', timeout=15, window=200))
 finally:
     stop(p)

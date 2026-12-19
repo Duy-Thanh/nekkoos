@@ -46,6 +46,9 @@ var
   RKind: array[0..MAX_REGIONS - 1] of Cardinal;
   RBase, RLen: array[0..MAX_REGIONS - 1] of QWord;
   RCount: Integer = 0;
+  RNext: Integer = 0;            { mục cũ nhất kế tiếp bị ghi đè khi bảng vùng đầy }
+  RDropped: QWord = 0;
+  RegLock: Cardinal = 0;
   WCount: Integer = 0;
   MtfOk: Boolean = False;
   WatchOn: Boolean = False;
@@ -741,11 +744,20 @@ procedure RegionAdd(kind, base, len: QWord);
 var i: Integer;
 begin
   if (len = 0) or (kind = 0) or (not GuestReadable(base, len)) then Exit;
+  Hv_SpinAcquire(@RegLock);
   for i := 0 to RCount - 1 do
-    if RBase[i] = base then begin RKind[i] := Cardinal(kind); RLen[i] := len; Exit; end;
-  if RCount >= MAX_REGIONS then Exit;
-  RKind[RCount] := Cardinal(kind); RBase[RCount] := base; RLen[RCount] := len;
-  Inc(RCount);
+    if RBase[i] = base then begin RKind[i] := Cardinal(kind); RLen[i] := len; Hv_SpinRelease(@RegLock); Exit; end;
+  if RCount < MAX_REGIONS then
+  begin
+    i := RCount; Inc(RCount);
+  end
+  else
+  begin
+    i := RNext; RNext := (RNext + 1) mod MAX_REGIONS;      { bảng đầy: ghi đè mục cũ nhất (có thể là ngăn xếp đã trả) }
+    Inc(RDropped);
+  end;
+  RKind[i] := Cardinal(kind); RBase[i] := base; RLen[i] := len;
+  Hv_SpinRelease(@RegLock);
 end;
 
 procedure PrintClass(label_: PChar; addr: QWord);
@@ -765,10 +777,12 @@ end;
 
 { Ghi chú của kernel (hypercall 1): đọc tối đa 32 byte từ ptr (ánh xạ đồng nhất), ghi vào vòng vết theo khúc 8 byte. }
 procedure Annotate(ptr, len: QWord);
-var i: Integer; chunk: QWord; j: QWord; b: Byte; n: Integer;
+var i: Integer; chunk: QWord; j: QWord; b: Byte; n: Integer; rip0: QWord;
 begin
   if (len = 0) or (len > 32) or (not GuestReadable(ptr, len)) then Exit;
   n := Integer((len + 7) div 8);
+  rip0 := Q(V_G_RIP);
+  Hv_SpinAcquire(@HvLock);                  { một lời nhắn = một khối liền, các lõi không chen nhau }
   { ghi từ khúc cuối về khúc đầu: danh sách "mới nhất trước" đọc ra đúng thứ tự chữ }
   for i := n - 1 downto 0 do
   begin
@@ -779,15 +793,16 @@ begin
       if QWord(i) * 8 + j < len then b := PByte(ptr)[QWord(i) * 8 + j];
       chunk := chunk or (QWord(b) shl (8 * j));
     end;
-    TraceAdd($3000, Q(V_G_RIP), chunk);
+    Trace_Add(Hv_Rdtsc, Word(Hv_CoreIdx), $3000, rip0, chunk);
   end;
+  Hv_SpinRelease(@HvLock);
 end;
 
 procedure PrintThreads;
 var j: QWord; i: Cardinal; p: PQWord;
 begin
   PutKV('thread table @ ', ThrBase); PutKV('stride        ', ThrStride); PutKV('slots         ', ThrCount);
-  if (ThrBase = 0) or (ThrStride = 0) or (ThrCount > 4096) then Exit;
+  if (ThrBase = 0) or (ThrStride < 8) or (ThrStride > 4096) or (ThrCount > 4096) then Exit;   { ≤ 16 MiB: tích không tràn }
   if not GuestReadable(ThrBase, ThrStride * ThrCount) then begin PutS('table inside HV memory?!'#10); Exit; end;
   PutS('slot: Rsp active.. q2 q3 q4 q5=KStackTop q6=AddrSpace'#10);
   for j := 0 to ThrCount - 1 do
@@ -1016,7 +1031,7 @@ begin
   end
   else if IsCmd('regions') then
   begin
-    PutKV('regions      : ', RCount);
+    PutKV('regions      : ', RCount); PutKV('overwritten   : ', RDropped);
     for k := 0 to RCount - 1 do begin PutHex(k); PutS(': kind '); PutHex(RKind[k]); Out(32); PutHex(RBase[k]); Out(32); PutHex(RLen[k]); PutS(#10); end;
   end
   else if IsCmd('hostfault') then begin PutS('executing ud2 inside the HV (this core stops)'#10); Hv_Ud2; end
@@ -1106,7 +1121,11 @@ begin
       if frame[0] = HC_WATCH then begin if WatchOn then WatchAdd(frame[6], frame[5], frame[2]); frame[0] := 0; end
       else if frame[0] = HC_ANNOTATE then begin Annotate(frame[6], frame[5]); frame[0] := 0; end
       else if frame[0] = HC_REGION then begin RegionAdd(frame[6], frame[5], frame[2]); frame[0] := 0; end
-      else if frame[0] = HC_THREADS then begin ThrBase := frame[6]; ThrStride := frame[5]; ThrCount := frame[2]; frame[0] := 0; end
+      else if frame[0] = HC_THREADS then begin
+        if (frame[5] >= 8) and (frame[5] <= 4096) and (frame[2] >= 1) and (frame[2] <= 4096) then
+        begin ThrBase := frame[6]; ThrStride := frame[5]; ThrCount := frame[2]; frame[0] := 0; end
+        else frame[0] := QWord($FFFFFFFFFFFFFFFF);
+      end
       else frame[0] := QWord($FFFFFFFFFFFFFFFF);
       Skip(0);
     end;
