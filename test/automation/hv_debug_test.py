@@ -78,6 +78,16 @@ try:
     out = ask(s, 'status');     check('status answers while stopped', 'stopped' in out, out)
     out = ask(s, 'go');         check('go', 'running' in out, out)
     out = ask(s, 'bogus');      check('unknown command', 'unknown' in out, out)
+    # flight dump: một #PF Ring-3 cố ý (phím 'f' của stresstest) phải ra dump đầy đủ và máy vẫn chạy tiếp
+    time.sleep(3); st.type_text('root\n'); st.wait_for(r'Password:', timeout=20, window=200)
+    st.type_text('nekko123\n'); st.wait_for(r'root@nekkoOS#', timeout=25, window=400)
+    st.type_text('run stress~1.exe\n'); time.sleep(4); st.type_text('f'); time.sleep(3)
+    log = open(st.SERIAL_LOG, 'rb').read().decode('latin1')
+    check('user #PF produces a flight dump', 'HV flight dump: user page fault' in log and 'code at RIP' in log and 'stack at RSP' in log and 'R15' in log, log[-300:])
+    st.type_text('q'); time.sleep(2)
+    alive = st.wait_for(r'root@nekkoOS#', timeout=20, window=600)
+    check('system still alive after the injected fault', alive, open(st.SERIAL_LOG, 'rb').read().decode('latin1')[-400:])
+    open('/tmp/claude-1000/s/882383548445/scratchpad/hvdbg.log', 'wb').write(open(st.SERIAL_LOG, 'rb').read())
 finally:
     stop(p)
 

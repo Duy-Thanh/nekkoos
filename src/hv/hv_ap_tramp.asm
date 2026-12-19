@@ -24,7 +24,7 @@ pm:
     or eax, 0x620               ; PAE + OSFXSR + OSXMMEXCPT
     mov cr4, eax
     mov eax, cr0
-    and eax, 0xFFFFFFFB         ; EM = 0
+    and eax, 0x9FFFFFFB         ; EM = 0; CD = NW = 0 (sau INIT cache bị tắt: chạy cực chậm)
     or eax, 0x22                ; MP, NE
     mov cr0, eax
     mov eax, dword [0x6F00]
