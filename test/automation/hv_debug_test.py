@@ -58,7 +58,11 @@ def run_hvtest():
 
 
 def check(name, ok, info=''):
-    ok = bool(ok); res.append(ok); print(('  [PASS] ' if ok else '  [FAIL] ') + name + (' - ' + info[:120].replace('\n', ' | ') if not ok else ''))
+    ok = bool(ok)
+    if not ok:
+        import shutil; os.makedirs('test/automation/logs', exist_ok=True)
+        shutil.copy(st.SERIAL_LOG, 'test/automation/logs/hv_debug-fail-%d.log' % len(res))
+    res.append(ok); print(('  [PASS] ' if ok else '  [FAIL] ') + name + (' - ' + info[:120].replace('\n', ' | ') if not ok else ''))
 
 p = start(True)
 try:
@@ -98,7 +102,7 @@ try:
         time.sleep(0.5)
     time.sleep(1)
     log = open(st.SERIAL_LOG, 'rb').read().decode('latin1')
-    check('user #PF produces a flight dump', 'HV flight dump: user page fault' in log and 'code at RIP' in log and 'stack at RSP' in log and 'R15' in log, log[-300:])
+    check('user #PF produces a flight dump', 'HV flight dump: user page fault' in log and re.search(r'vector\s*: 0*0?E\b', log) and 'fault addr   : 00007FFFFFFFF000' in log and 'R15' in log and 'code at RIP' in log, log[-300:])
     st.type_text('\n'); time.sleep(2)
     alive = st.wait_for(r'root@nekkoOS#', timeout=20, window=600)
     check('system still alive after the injected fault', alive, open(st.SERIAL_LOG, 'rb').read().decode('latin1')[-400:])
@@ -117,7 +121,6 @@ try:
     log = open(st.SERIAL_LOG, 'rb').read().decode('latin1')
     check('guest read of HV memory is refused and reported', 'guest touched HV memory' in log and 'hvtest: MEM READ' not in log, log[-300:])
     st.type_text('\n'); time.sleep(1)
-    open('/tmp/claude-1000/s/882383548445/scratchpad/hvdbg2.log','wb').write(open(st.SERIAL_LOG,'rb').read())
     check('system alive after the HV-memory fault', st.wait_for(r'root@nekkoOS#', timeout=20, window=600))
     # đường lỗi của chính HV: ud2 trong host phải ra đúng vector 6, RIP thật, không treo vì lệch stack
     ask(s, 'hostfault', 3)

@@ -81,12 +81,33 @@ var
 var
   Sink: Word = $3F8;            { cổng ra hiện hành: COM1 cho thông báo/dump, COM2 khi đang trả lời lệnh }
 
-procedure Out1(c: Byte);
-var n: Cardinal;
+var
+  PerCore: Boolean = False;      { true sau lần exit đầu tiên: từ đó GS trỏ dữ liệu của lõi, Hv_CoreIdx dùng được }
+  CoreSink: array[0..63] of Word;  { cổng ra riêng từng lõi (0 = COM1): một lõi trả lời lệnh COM2 không được kéo chữ của lõi khác sang COM2 }
+
+function CurSink: Word;
+var i: QWord;
 begin
+  if not PerCore then begin CurSink := Sink; Exit; end;
+  i := Hv_CoreIdx;
+  if (i > 63) or (CoreSink[i] = 0) then CurSink := $3F8 else CurSink := CoreSink[i];
+end;
+
+procedure SetSink(port: Word);
+var i: QWord;
+begin
+  if not PerCore then begin Sink := port; Exit; end;
+  i := Hv_CoreIdx;
+  if i <= 63 then begin if port = $3F8 then CoreSink[i] := 0 else CoreSink[i] := port; end;
+end;
+
+procedure Out1(c: Byte);
+var n: Cardinal; port: Word;
+begin
+  port := CurSink;
   n := 0;
-  while ((Hv_In8(Sink + 5) and $20) = 0) and (n < 100000) do Inc(n);   { chờ THR trống, có giới hạn }
-  Hv_Out8(Sink, c);
+  while ((Hv_In8(port + 5) and $20) = 0) and (n < 100000) do Inc(n);   { chờ THR trống, có giới hạn }
+  Hv_Out8(port, c);
 end;
 
 procedure Out(c: Byte);
@@ -888,7 +909,7 @@ procedure DumpAndHalt(frame: PQWord; why: PChar);
 var i: Cardinal; tsc, rip, arg: QWord; core, reason: Word;
 begin
   Hv_SpinAcquire(@ConLock);                  { không bao giờ nhả: lõi này dừng hẳn }
-  Sink := $3F8;
+  SetSink($3F8);
   PutS(#10'=== HV: '); PutS(why); PutS(' ==='#10);
   PrintRegs(frame);
   PutS('last exits (newest first): reason rip arg'#10);
@@ -905,7 +926,7 @@ procedure FlightDump(frame: PQWord; title: PChar; vec: QWord);
 var i: Cardinal; tsc, rip, arg: QWord; core, reason: Word;
 begin
   Hv_SpinAcquire(@ConLock);
-  Sink := $3F8;
+  SetSink($3F8);
   PutS(#10'=== HV flight dump: '); PutS(title); PutS(' ==='#10);
   PutKV('vector       : ', vec);
   PutKV('fault addr   : ', Q(V_QUAL));
@@ -1042,11 +1063,11 @@ end;
 
 { Đọc COM2: gom thành dòng, chạy lệnh khi gặp xuống dòng. Gọi từ exit của đồng hồ ưu tiên; mỗi lần một lõi. }
 procedure PollCom2(frame: PQWord);
-var c: Byte; old: Word;
+var c: Byte;
 begin
   if not DebugOn then Exit;
   if Hv_SpinTry(@CmdLock) = 0 then Exit;
-  old := Sink; Sink := $2F8;
+  SetSink($2F8);
   while (Hv_In8($2F8 + 5) and 1) <> 0 do
   begin
     c := Hv_In8($2F8);
@@ -1058,7 +1079,7 @@ begin
     else if (c = 8) or (c = 127) then begin if RxLen > 0 then Dec(RxLen); end
     else if RxLen < 79 then begin RxBuf[RxLen] := c; Inc(RxLen); end;
   end;
-  Sink := old;
+  SetSink($3F8);
   Hv_SpinRelease(@CmdLock);
 end;
 
@@ -1068,6 +1089,7 @@ var
   i: Integer; c0, ent: Cardinal;
   c: array[0..3] of Cardinal;
 begin
+  PerCore := True;   { GS của lõi này đã nạp từ VMCS host }
   reason := Q(V_EXIT_REASON);
   if ((reason and $FFFF) <> 0) and ((reason and $FFFF) <> 28) and ((reason and $FFFF) <> 52) then   { 52 (đồng hồ thăm dò COM2) sẽ làm ngập vòng ghi }   { 0 và 28 tự ghi mục riêng, có thêm thông tin }
     TraceAdd(Word(reason and $FFFF), Q(V_G_RIP), Q(V_QUAL));
@@ -1234,7 +1256,7 @@ end;
 procedure Hv_HostException(vec, err, rip, cs, rfl, rsp: QWord); cdecl;
 begin
   Hv_SpinAcquire(@ConLock);
-  Sink := $3F8;
+  SetSink($3F8);
   PutS(#10'=== HV: exception inside the hypervisor ==='#10);
   PutKV('core         : ', Hv_CoreIdx);
   PutKV('vector       : ', vec); PutKV('error code   : ', err);
@@ -1248,7 +1270,7 @@ end;
 procedure Hv_VmFailed(field, kind: QWord); cdecl;
 begin
   Hv_SpinAcquire(@ConLock);
-  Sink := $3F8;
+  SetSink($3F8);
   if kind = 0 then PutS(#10'=== HV: VMREAD failed ==='#10) else PutS(#10'=== HV: INVEPT failed ==='#10);
   PutKV('field/type   : ', field);
   Hv_Halt;
