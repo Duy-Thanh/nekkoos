@@ -781,18 +781,31 @@ begin
   Hv_SpinRelease(@RegLock);
 end;
 
+{ Chụp một mục dưới RegLock: RBase/RLen/RKind luôn thuộc cùng một mục dù lõi khác đang ghi đè. In thì làm ngoài khoá. }
+function RegSnap(i: Integer; var kind: Cardinal; var base, len: QWord): Boolean;
+begin
+  Hv_SpinAcquire(@RegLock);
+  RegSnap := (i >= 0) and (i < RCount);
+  if RegSnap then begin kind := RKind[i]; base := RBase[i]; len := RLen[i]; end;
+  Hv_SpinRelease(@RegLock);
+end;
+
 procedure PrintClass(label_: PChar; addr: QWord);
-var i: Integer;
+var i: Integer; kind: Cardinal; base, len: QWord;
 begin
   PutS(label_); PutHex(addr);
-  for i := 0 to RCount - 1 do
-    if (addr >= RBase[i]) and (addr < RBase[i] + RLen[i]) then
+  i := 0;
+  while RegSnap(i, kind, base, len) do
+  begin
+    if (addr >= base) and (addr - base < len) then
     begin
-      PutS('  in region #'); PutHex(i); PutS(' kind '); PutHex(RKind[i]);
-      if RKind[i] = 1 then PutS(' (kernel stack)');
-      PutS(' ['); PutHex(RBase[i]); Out(32); PutHex(RLen[i]); PutS(']');
+      PutS('  in region #'); PutHex(i); PutS(' kind '); PutHex(kind);
+      if kind = 1 then PutS(' (kernel stack)');
+      PutS(' ['); PutHex(base); Out(32); PutHex(len); PutS(']');
       Break;
     end;
+    Inc(i);
+  end;
   PutS(#10);
 end;
 
@@ -1005,6 +1018,7 @@ end;
 
 procedure RunCommand(frame: PQWord);
 var pos, k: Integer; a, b: QWord; tsc, rip, arg: QWord; core, reason: Word;
+  rk: Cardinal; rb, rl: QWord;
 begin
   if RxLen = 0 then Exit;
   pos := 0;
@@ -1053,7 +1067,8 @@ begin
   else if IsCmd('regions') then
   begin
     PutKV('regions      : ', RCount); PutKV('overwritten   : ', RDropped);
-    for k := 0 to RCount - 1 do begin PutHex(k); PutS(': kind '); PutHex(RKind[k]); Out(32); PutHex(RBase[k]); Out(32); PutHex(RLen[k]); PutS(#10); end;
+    k := 0;
+    while RegSnap(k, rk, rb, rl) do begin PutHex(k); PutS(': kind '); PutHex(rk); Out(32); PutHex(rb); Out(32); PutHex(rl); PutS(#10); Inc(k); end;
   end
   else if IsCmd('hostfault') then begin PutS('executing ud2 inside the HV (this core stops)'#10); Hv_Ud2; end
   else if IsCmd('stop') then begin Stopped := True; PutS('stopped: every core parks at its next timer exit (go resumes)'#10); end
