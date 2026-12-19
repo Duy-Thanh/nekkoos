@@ -25,6 +25,7 @@ const
   V_G_LIMIT = $4800; V_G_GDTR_LIM = $4810; V_G_IDTR_LIM = $4812; V_G_AR = $4814;
   V_G_INTR = $4824; V_G_ACTIVITY = $4826; V_G_SYSENTER_CS = $482A; V_H_SYSENTER_CS = $4C00;
   V_CR0_MASK = $6000; V_CR4_MASK = $6002; V_CR0_SHADOW = $6004; V_CR4_SHADOW = $6006;
+  V_PREEMPT = $482E;
   V_QUAL = $6400;
   V_G_CR0 = $6800; V_G_CR3 = $6802; V_G_CR4 = $6804; V_G_BASE = $6806;
   V_G_GDTR_BASE = $6816; V_G_IDTR_BASE = $6818; V_G_DR7 = $681A; V_G_RSP = $681C; V_G_RIP = $681E;
@@ -47,6 +48,8 @@ procedure Hv_Out16(port: Word; v: Word); cdecl; external name 'Hv_Out16';
 function  Hv_Mmio32R(addr: QWord): Cardinal; cdecl; external name 'Hv_Mmio32R';
 procedure Hv_Mmio32W(addr: QWord; v: Cardinal); cdecl; external name 'Hv_Mmio32W';
 procedure Hv_SpinAcquire(lock: PCardinal); cdecl; external name 'Hv_SpinAcquire';
+function  Hv_SpinTry(lock: PCardinal): Cardinal; cdecl; external name 'Hv_SpinTry';
+procedure Hv_Pause; cdecl; external name 'Hv_Pause';
 procedure Hv_SpinRelease(lock: PCardinal); cdecl; external name 'Hv_SpinRelease';
 procedure Hv_WriteCr2(v: QWord); cdecl; external name 'Hv_WriteCr2';
 procedure Hv_WriteCr3(v: QWord); cdecl; external name 'Hv_WriteCr3';

@@ -54,13 +54,30 @@ var
   ArenaBase: QWord = 0;
   ArenaBytes: QWord = 0;
   LastReason: QWord = 0;
+  DebugOn: Boolean = False;     { opt/nekko_hvdebug: bật kênh lệnh COM2 }
+  Stopped: Boolean = False;
+  CmdLock: Cardinal = 0;
+  TotalExits: QWord = 0;
+  RxBuf: array[0..79] of Byte;
+  RxLen: Integer = 0;
 
 { ---- ra serial thô (COM1): HV không dùng terminal/khoá của kernel ---- }
 
+var
+  Sink: Word = $3F8;            { cổng ra hiện hành: COM1 cho thông báo/dump, COM2 khi đang trả lời lệnh }
+
+procedure Out1(c: Byte);
+var n: Cardinal;
+begin
+  n := 0;
+  while ((Hv_In8(Sink + 5) and $20) = 0) and (n < 100000) do Inc(n);   { chờ THR trống, có giới hạn }
+  Hv_Out8(Sink, c);
+end;
+
 procedure Out(c: Byte);
 begin
-  if c = 10 then Hv_Out8($3F8, 13);
-  Hv_Out8($3F8, c);
+  if c = 10 then Out1(13);
+  Out1(c);
 end;
 
 procedure PutS(s: PChar);
@@ -78,11 +95,27 @@ begin
   end;
 end;
 
+procedure PutByte(v: Byte);
+var d: Byte;
+begin
+  d := v shr 4; if d < 10 then Out(48 + d) else Out(55 + d);
+  d := v and 15; if d < 10 then Out(48 + d) else Out(55 + d);
+end;
+
 procedure PutKV(k: PChar; v: QWord);
 begin
   PutS(k); PutHex(v); PutS(#10);
 end;
 
+
+
+{ COM2 (0x2F8) 115200 8N1, thăm dò (không ngắt): kênh lệnh của HV, tách khỏi COM1 của kernel. }
+procedure InitCom2;
+begin
+  Hv_Out8($2F8 + 1, 0);
+  Hv_Out8($2F8 + 3, $80); Hv_Out8($2F8, 1); Hv_Out8($2F8 + 1, 0);   { divisor 1 = 115200 }
+  Hv_Out8($2F8 + 3, 3); Hv_Out8($2F8 + 2, $C7); Hv_Out8($2F8 + 4, 3);
+end;
 
 { ---- fw_cfg: có file `name` không ---- }
 
@@ -304,6 +337,7 @@ begin
   W(V_CR3_COUNT, 0); W(V_EXIT_MSR_ST, 0); W(V_EXIT_MSR_LD, 0); W(V_ENTRY_MSR_LD, 0); W(V_ENTRY_INTINFO, 0);
   W(V_MSR_BITMAP, GMsrBm); W(V_EPTP, GEptp); W(V_LINK, QWord($FFFFFFFFFFFFFFFF));
   W(V_CR0_MASK, 0); W(V_CR0_SHADOW, GCr0);
+  if DebugOn then W(V_PREEMPT, 150000);
   W(V_CR4_MASK, $2000); W(V_CR4_SHADOW, GCr4 and not QWord($2000));
 end;
 
@@ -420,6 +454,8 @@ begin
   WakeAps := up;
 end;
 
+var PINWANT: Cardinal = 0;
+
 { Hỏi: máy này chạy được HV không, và cần bao nhiêu trang. Chỉ ghi nhận, chưa đổi trạng thái CPU. }
 function Plan(rsdp: QWord): QWord;
 var cpu: array[0..3] of Cardinal; basic, fc, ept: QWord; skipped: Cardinal;
@@ -445,6 +481,7 @@ begin
   GCr0Fixed0 := Hv_ReadMsr(MSR_CR0_FIXED0); GCr0Fixed1 := Hv_ReadMsr(MSR_CR0_FIXED1);
   GCr4Fixed0 := Hv_ReadMsr(MSR_CR4_FIXED0); GCr4Fixed1 := Hv_ReadMsr(MSR_CR4_FIXED1);
   WatchOn := FwCfgHas('opt/nekko_hvwatch', 17);
+  DebugOn := FwCfgHas('opt/nekko_hvdebug', 17);
   BspApic := Byte(cpu[1] shr 24);
 
   NIds := 0; skipped := 0; MultiOk := False;
@@ -558,12 +595,13 @@ begin
   GEptp := Ept_Pointer; GMsrBm := msrbm; GHostCr3 := hostPt; GGdt := gdt; GIdt := idt; GTss := tss;
 
   { điều khiển (tính một lần, dùng cho mọi lõi) }
+  if DebugOn then PINWANT := 1 shl 6;
   GCr0 := (Hv_ReadCr0 or GCr0Fixed0) and GCr0Fixed1;
   GCr4 := (Hv_ReadCr4 or $2000 or GCr4Fixed0) and GCr4Fixed1;
   proc2want := (1 shl 1) or (1 shl 3) or (1 shl 12) or (1 shl 20);
   if multi then proc2want := proc2want or (1 shl 7);             { unrestricted guest: lõi phụ bắt đầu ở real mode }
-  if GTrueCtl then begin GPin := Adjust(MSR_TRUE_PIN, 0); GProc := Adjust(MSR_TRUE_PROC, (1 shl 15) or (1 shl 28) or (1 shl 31)); end
-  else begin GPin := Adjust(MSR_PIN, 0); GProc := Adjust(MSR_PROC, (1 shl 15) or (1 shl 28) or (1 shl 31)); end;
+  if GTrueCtl then begin GPin := Adjust(MSR_TRUE_PIN, PINWANT); GProc := Adjust(MSR_TRUE_PROC, (1 shl 15) or (1 shl 28) or (1 shl 31)); end
+  else begin GPin := Adjust(MSR_PIN, PINWANT); GProc := Adjust(MSR_PROC, (1 shl 15) or (1 shl 28) or (1 shl 31)); end;
   GProc2 := Adjust(MSR_PROC2, proc2want);
   if GTrueCtl then begin
     GExit := Adjust(MSR_TRUE_EXIT, (1 shl 9) or (1 shl 20) or (1 shl 21));
@@ -572,6 +610,8 @@ begin
     GExit := Adjust(MSR_EXIT, (1 shl 9) or (1 shl 20) or (1 shl 21));
     GEntry := Adjust(MSR_ENTRY, (1 shl 9) or (1 shl 15));
   end;
+  if DebugOn and ((GPin and (1 shl 6)) = 0) then begin PutS('HV: no preemption timer, debug channel disabled'#10); DebugOn := False; end;
+  if DebugOn then InitCom2;
   ept := Hv_ReadMsr(MSR_PROC);
   MtfOk := WatchOn and (((GProc and PROC_MTF) <> 0) or (((ept shr 32) and PROC_MTF) <> 0));
   CurProc := GProc;
@@ -695,6 +735,151 @@ begin
   W(V_G_RIP, Q(V_G_RIP) + Q(V_EXIT_ILEN));
 end;
 
+
+{ ---- kênh lệnh COM2 (chỉ khi có opt/nekko_hvdebug) ---- }
+
+function HexVal(c: Byte): Integer;
+begin
+  HexVal := -1;
+  if (c >= 48) and (c <= 57) then HexVal := c - 48
+  else if (c >= 97) and (c <= 102) then HexVal := c - 87
+  else if (c >= 65) and (c <= 70) then HexVal := c - 55;
+end;
+
+{ Đọc một số hex (có thể có tiền tố 0x) từ line[pos..]; bỏ khoảng trắng. False nếu không có số. }
+function ParseHex(var pos: Integer; var v: QWord): Boolean;
+var d: Integer; any: Boolean;
+begin
+  v := 0; any := False;
+  while (pos < RxLen) and (RxBuf[pos] = 32) do Inc(pos);
+  if (pos + 1 < RxLen) and (RxBuf[pos] = 48) and ((RxBuf[pos + 1] or 32) = 120) then Inc(pos, 2);
+  while pos < RxLen do
+  begin
+    d := HexVal(RxBuf[pos]);
+    if d < 0 then Break;
+    v := (v shl 4) or QWord(d); any := True; Inc(pos);
+  end;
+  ParseHex := any;
+end;
+
+function IsCmd(const w: PChar): Boolean;
+var i: Integer;
+begin
+  i := 0;
+  while (w[i] <> #0) and (i < RxLen) and (RxBuf[i] = Ord(w[i])) do Inc(i);
+  IsCmd := (w[i] = #0) and ((i = RxLen) or (RxBuf[i] = 32));
+end;
+
+{ Bộ nhớ vật lý của guest có được đọc không: không phải ảnh hay vùng của HV. }
+function GuestReadable(pa, len: QWord): Boolean;
+begin
+  GuestReadable := not (((pa < ArenaBase + ArenaBytes) and (pa + len > ArenaBase)) or
+                        ((pa < Params[1] + Params[2]) and (pa + len > Params[1])));
+end;
+
+{ Dịch địa chỉ ảo của guest bằng CR3 hiện tại; in từng tầng. }
+procedure CmdTranslate(va: QWord);
+var e, tbl: QWord; sh: Integer; lvl: Integer;
+begin
+  tbl := Q(V_G_CR3) and $FFFFFFFFFFFFF000;
+  for lvl := 4 downto 1 do
+  begin
+    sh := 12 + 9 * (lvl - 1);
+    if not GuestReadable(tbl, 4096) then begin PutS('table in HV memory?!'#10); Exit; end;
+    e := PQWord(tbl + ((va shr sh) and $1FF) * 8)^;
+    PutS('L'); PutHex(lvl); Out(32); PutHex(e); PutS(#10);
+    if (e and 1) = 0 then begin PutS('not present'#10); Exit; end;
+    if (lvl = 1) or ((lvl <= 3) and ((e and $80) <> 0)) then
+    begin
+      PutS('phys '); PutHex((e and $FFFFFFFFFF000 and not ((QWord(1) shl sh) - 1)) or (va and ((QWord(1) shl sh) - 1))); PutS(#10);
+      Exit;
+    end;
+    tbl := e and $FFFFFFFFFF000;
+  end;
+end;
+
+procedure CmdDump(pa, len: QWord);
+var i: QWord;
+begin
+  if len = 0 then len := 64;
+  if len > 512 then len := 512;
+  if not GuestReadable(pa, len) then begin PutS('refused: HV memory'#10); Exit; end;
+  for i := 0 to len - 1 do
+  begin
+    if (i and 15) = 0 then begin if i <> 0 then PutS(#10); PutHex(pa + i); PutS(': '); end;
+    PutByte(PByte(pa)[i]); Out(32);
+  end;
+  PutS(#10);
+end;
+
+procedure RunCommand(frame: PQWord);
+var pos, k: Integer; a, b: QWord; tsc, rip, arg: QWord; core, reason: Word;
+begin
+  if RxLen = 0 then Exit;
+  pos := 0;
+  if IsCmd('help') then
+    PutS('status | regs | trace [n] | translate <va> | dump <pa> [len] | stop | go'#10)
+  else if IsCmd('status') then
+  begin
+    PutKV('cores        : ', NCores); PutKV('exits        : ', TotalExits);
+    PutKV('trace events : ', Trace_Count); PutKV('stopped      : ', Ord(Stopped));
+    PutKV('flight dumps : ', FlightDumps); PutKV('last reason  : ', LastReason);
+  end
+  else if IsCmd('regs') then
+  begin
+    PutKV('core         : ', Hv_CoreIdx);
+    PutKV('guest RIP    : ', Q(V_G_RIP)); PutKV('guest RSP    : ', Q(V_G_RSP)); PutKV('guest RFLAGS : ', Q(V_G_RFLAGS));
+    PutKV('guest CR0    : ', Q(V_G_CR0)); PutKV('guest CR3    : ', Q(V_G_CR3)); PutKV('guest CR4    : ', Q(V_G_CR4));
+    PutKV('guest EFER   : ', Q(V_G_EFER)); PutKV('guest CS     : ', Q(V_GUEST_SEL + 2));
+    PutKV('(GPRs are those of the exit that polled the channel)', 0);
+    PutKV('RAX          : ', frame[0]); PutKV('RCX          : ', frame[1]); PutKV('RDX          : ', frame[2]);
+    PutKV('RBX          : ', frame[3]); PutKV('RBP          : ', frame[4]); PutKV('RSI          : ', frame[5]);
+    PutKV('RDI          : ', frame[6]);
+  end
+  else if IsCmd('trace') then
+  begin
+    pos := 5; if not ParseHex(pos, a) then a := 32;
+    if a > 256 then a := 256;
+    PutS('reason rip arg tsc core (newest first)'#10);
+    for k := 0 to Integer(a) - 1 do
+      if Trace_Get(k, tsc, core, reason, rip, arg) then
+      begin PutHex(reason); Out(32); PutHex(rip); Out(32); PutHex(arg); Out(32); PutHex(tsc); Out(32); PutHex(core); PutS(#10); end;
+  end
+  else if IsCmd('translate') then
+  begin
+    pos := 9; if ParseHex(pos, a) then CmdTranslate(a) else PutS('usage: translate <va>'#10);
+  end
+  else if IsCmd('dump') then
+  begin
+    pos := 4; if ParseHex(pos, a) then begin if not ParseHex(pos, b) then b := 64; CmdDump(a, b); end else PutS('usage: dump <pa> [len]'#10);
+  end
+  else if IsCmd('stop') then begin Stopped := True; PutS('stopped: every core parks at its next timer exit (go resumes)'#10); end
+  else if IsCmd('go') then begin Stopped := False; PutS('running'#10); end
+  else PutS('unknown command (help)'#10);
+end;
+
+{ Đọc COM2: gom thành dòng, chạy lệnh khi gặp xuống dòng. Gọi từ exit của đồng hồ ưu tiên; mỗi lần một lõi. }
+procedure PollCom2(frame: PQWord);
+var c: Byte; old: Word;
+begin
+  if not DebugOn then Exit;
+  if Hv_SpinTry(@CmdLock) = 0 then Exit;
+  old := Sink; Sink := $2F8;
+  while (Hv_In8($2F8 + 5) and 1) <> 0 do
+  begin
+    c := Hv_In8($2F8);
+    if (c = 13) or (c = 10) then
+    begin
+      if RxLen > 0 then begin RunCommand(frame); RxLen := 0; end;
+      PutS('hv> ');
+    end
+    else if (c = 8) or (c = 127) then begin if RxLen > 0 then Dec(RxLen); end
+    else if RxLen < 79 then begin RxBuf[RxLen] := c; Inc(RxLen); end;
+  end;
+  Sink := old;
+  Hv_SpinRelease(@CmdLock);
+end;
+
 procedure Hv_HandleExit(frame: PQWord); cdecl;
 var
   reason, leaf, sub, gpa, nv, info, vec, qual: QWord; regIdx: Cardinal;
@@ -705,6 +890,7 @@ begin
   if ((reason and $FFFF) <> 0) and ((reason and $FFFF) <> 28) then   { 0 và 28 tự ghi mục riêng, có thêm thông tin }
     TraceAdd(Word(reason and $FFFF), Q(V_G_RIP), Q(V_QUAL));
   LastReason := reason;
+  Inc(TotalExits);
   if (reason and $80000000) <> 0 then DumpAndHalt(frame, 'VM-entry failure');
   case reason and $FFFF of
     0: begin                          { ngoại lệ trong bộ lọc: #PF user, #GP }
@@ -796,6 +982,10 @@ begin
       PendPage := QWord($FFFFFFFFFFFFFFFF);
     end;
     49: DumpAndHalt(frame, 'EPT misconfiguration');
+    52: begin                         { đồng hồ ưu tiên: thăm dò kênh lệnh; "stop" giữ mọi lõi ở đây }
+      PollCom2(frame);
+      while Stopped do begin PollCom2(frame); Hv_Pause; end;
+    end;
     3: GuestReset(0, 3);              { INIT: lõi về trạng thái chờ SIPI }
     4: begin                          { SIPI: lõi bắt đầu ở real mode tại vector << 12 }
       vec := Q(V_QUAL) and $FF;

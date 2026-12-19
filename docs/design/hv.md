@@ -102,8 +102,13 @@ H2a (1 lõi, passthrough, ghi vết, bắt triple fault) → H3 (watchpoint EPT 
 Khác với phần H3 ban đầu (đã thiết kế lại): thay vì watchpoint EPT cho mọi ghi (quá chậm dưới KVM lồng), HV là **flight recorder**: ghi mọi lần nạp CR3,
 bắt #PF của user-mode và #GP, in dump (có ngữ cảnh 32 lần chuyển gần nhất) rồi tiêm lại ngoại lệ. Watchpoint EPT còn, nhưng chỉ khi có `opt/nekko_hvwatch`.
 
+- **Kênh lệnh COM2 (xong):** chỉ khi có `opt/nekko_hvdebug` (không có thì COM2 không bị đụng và đồng hồ ưu tiên không bật). Thăm dò bằng VMX-preemption timer
+  (~mỗi vài trăm µs, mọi lõi). Lệnh: `help status regs trace [n] translate <va> dump <pa> [len] stop go`; `dump` từ chối vùng/ảnh của HV; `regs` trả
+  trạng thái của lõi vừa thăm dò; `stop` giữ mọi lõi ở lần exit đồng hồ kế tiếp tới khi `go`. Test: `test/automation/hv_debug_test.py` (trong `make test`).
+  Dùng: QEMU `-serial unix:/tmp/hv.sock,server=on,wait=off` (cổng nối tiếp thứ hai) + `-fw_cfg name=opt/nekko_hvdebug,string=1`.
+
 Còn thiếu so với spec:
-- **Kênh lệnh COM2** (`status/regs/trace/watch/dump/stop/go/translate`, `opt/nekko_hvdebug`): chưa làm; HV in lên COM1.
+- Kênh COM2: không có lệnh `watch`/`mode` (watch chỉ qua `opt/nekko_hvwatch` + hypercall).
 - **Hypercall 1, 2 (Annotate, RegisterRegion)**; hypercall 4 (bảng thread) đã gửi nhưng phần dump bảng thread đang rỗng, chưa điều tra.
 - RISC-V/ARM64 (H5), lõi x2APIC (HV quay về chỉ ảo hoá lõi khởi động).
 
