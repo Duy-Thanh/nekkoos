@@ -81,13 +81,35 @@ try:
     # flight dump: một #PF Ring-3 cố ý (phím 'f' của stresstest) phải ra dump đầy đủ và máy vẫn chạy tiếp
     time.sleep(3); st.type_text('root\n'); st.wait_for(r'Password:', timeout=20, window=200)
     st.type_text('nekko123\n'); st.wait_for(r'root@nekkoOS#', timeout=25, window=400)
-    st.type_text('run stress~1.exe\n'); time.sleep(4); st.type_text('f'); time.sleep(3)
+    st.type_text('run stress~1.exe\n'); time.sleep(4); st.type_text('f')
+    for _ in range(40):
+        log = open(st.SERIAL_LOG, 'rb').read().decode('latin1')
+        if 'stack at RSP' in log and 'EXCEPTION 0x0E' in log: break
+        time.sleep(0.5)
+    time.sleep(1)
     log = open(st.SERIAL_LOG, 'rb').read().decode('latin1')
     check('user #PF produces a flight dump', 'HV flight dump: user page fault' in log and 'code at RIP' in log and 'stack at RSP' in log and 'R15' in log, log[-300:])
-    st.type_text('q'); time.sleep(2)
+    st.type_text('\n'); time.sleep(2)
     alive = st.wait_for(r'root@nekkoOS#', timeout=20, window=600)
     check('system still alive after the injected fault', alive, open(st.SERIAL_LOG, 'rb').read().decode('latin1')[-400:])
-    open('/tmp/claude-1000/s/882383548445/scratchpad/hvdbg.log', 'wb').write(open(st.SERIAL_LOG, 'rb').read())
+    # COM2 bị giấu khỏi guest
+    st.type_text('run hvtest.exe\n'); st.wait_for(r'hvtest ready', timeout=20, window=60); st.type_text('p')
+    check('COM2 is hidden from the guest (reads 0xFF)', st.wait_for(r'hvtest: PORT HIDDEN', timeout=15, window=200))
+    # guest đọc bộ nhớ của HV: bị chặn, HV báo và tiêm #GP, hệ thống còn sống
+    arena = re.search(r'arena base\s+([0-9A-F]{16})', open(st.SERIAL_LOG, 'rb').read().decode('latin1'))
+    st.type_text('\n'); time.sleep(1)
+    st.type_text('run hvtest.exe\n'); st.wait_for(r'hvtest ready', timeout=20, window=60); st.type_text('m' + arena.group(1)[8:].lower())
+    time.sleep(4)
+    log = open(st.SERIAL_LOG, 'rb').read().decode('latin1')
+    check('guest read of HV memory is refused and reported', 'guest touched HV memory' in log and 'hvtest: MEM READ' not in log, log[-300:])
+    st.type_text('\n'); time.sleep(1)
+    open('/tmp/claude-1000/s/882383548445/scratchpad/hvdbg2.log','wb').write(open(st.SERIAL_LOG,'rb').read())
+    check('system alive after the HV-memory fault', st.wait_for(r'root@nekkoOS#', timeout=20, window=600))
+    # đường lỗi của chính HV: ud2 trong host phải ra đúng vector 6, RIP thật, không treo vì lệch stack
+    ask(s, 'hostfault', 3)
+    time.sleep(1)
+    log = open(st.SERIAL_LOG, 'rb').read().decode('latin1')
+    check('fault inside the HV reports vector 6 and a RIP', 'exception inside the hypervisor' in log and re.search(r'vector\s*: 0*6\n', log.replace('\r', '')) and re.search(r'RIP\s*: [0-9A-F]{16}', log), log[-300:])
 finally:
     stop(p)
 
@@ -99,6 +121,10 @@ try:
     try: d = s.recv(100)
     except socket.timeout: d = b''
     check('boot + channel silent without opt/nekko_hvdebug', ok and d == b'', repr(d))
+    time.sleep(3); st.type_text('root\n'); st.wait_for(r'Password:', timeout=20, window=200)
+    st.type_text('nekko123\n'); st.wait_for(r'root@nekkoOS#', timeout=25, window=400)
+    st.type_text('run hvtest.exe\n'); st.wait_for(r'hvtest ready', timeout=20, window=60); st.type_text('p')
+    check('without the debug channel COM2 is not hidden', st.wait_for(r'hvtest: PORT VISIBLE', timeout=15, window=200))
 finally:
     stop(p)
 print(f'  {sum(res)}/{len(res)} passed')

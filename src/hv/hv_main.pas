@@ -15,7 +15,8 @@ function HvMain(op: QWord; argp: PQWord): QWord; cdecl; public name 'HvMain';
 procedure Hv_HandleExit(frame: PQWord); cdecl; public name 'Hv_HandleExit';
 procedure Hv_ApMain(idx: QWord); cdecl; public name 'Hv_ApMain';
 procedure Hv_ResumeFailed; cdecl; public name 'Hv_ResumeFailed';
-procedure Hv_HostException(a, b: QWord); cdecl; public name 'Hv_HostException';
+procedure Hv_HostException(vec, err, rip, cs, rfl, rsp: QWord); cdecl; public name 'Hv_HostException';
+procedure Hv_VmFailed(field, kind: QWord); cdecl; public name 'Hv_VmFailed';
 
 implementation
 
@@ -465,6 +466,8 @@ begin
     if CoreState[idx] = 3 then begin Inc(up); Inc(idx); end
     else begin PutS('HV: AP did not reach VMX, apic id '); PutHex(ids[i]); PutS(#10); end;
   end;
+  { các lõi đã đi hết: xoá trampoline và hộp thư (có CR3/stack của HV), để guest không đọc được }
+  for i := 0 to 2 * PAGE - 1 do PByte(TrampBase)[i] := 0;
   Hv_WriteCr3(saved);
   WakeAps := up;
 end;
@@ -603,7 +606,7 @@ begin
   hostGdt[2] := QWord($00CF93000000FFFF);
   hostGdt[3] := (QWord($67)) or ((tss and $FFFFFF) shl 16) or (QWord($8B) shl 40) or (((tss shr 24) and $FF) shl 56);
   hostGdt[4] := tss shr 32;
-  for i := 0 to 255 do SetIdtGate(PByte(idt), Integer(i), QWord(@Hv_HostFault));
+  for i := 0 to 255 do SetIdtGate(PByte(idt), Integer(i), Hv_HostStubBase + i * 16);
 
   { EPT }
   Ept_Init(Pointer(eptPool), eptPool, EPT_POOL_PAGES);
@@ -970,7 +973,7 @@ begin
   if RxLen = 0 then Exit;
   pos := 0;
   if IsCmd('help') then
-    PutS('status | regs | trace [n] | notes | threads | regions | translate <va> | dump <pa> [len] | stop | go'#10)
+    PutS('status | regs | trace [n] | notes | threads | regions | translate <va> | dump <pa> [len] | stop | go | hostfault'#10)
   else if IsCmd('status') then
   begin
     PutKV('cores        : ', NCores); PutKV('exits        : ', TotalExits);
@@ -1016,6 +1019,7 @@ begin
     PutKV('regions      : ', RCount);
     for k := 0 to RCount - 1 do begin PutHex(k); PutS(': kind '); PutHex(RKind[k]); Out(32); PutHex(RBase[k]); Out(32); PutHex(RLen[k]); PutS(#10); end;
   end
+  else if IsCmd('hostfault') then begin PutS('executing ud2 inside the HV (this core stops)'#10); Hv_Ud2; end
   else if IsCmd('stop') then begin Stopped := True; PutS('stopped: every core parks at its next timer exit (go resumes)'#10); end
   else if IsCmd('go') then begin Stopped := False; PutS('running'#10); end
   else PutS('unknown command (help)'#10);
@@ -1208,12 +1212,26 @@ begin
   Hv_Halt;
 end;
 
-procedure Hv_HostException(a, b: QWord); cdecl;
+procedure Hv_HostException(vec, err, rip, cs, rfl, rsp: QWord); cdecl;
 begin
   Hv_SpinAcquire(@ConLock);
   Sink := $3F8;
   PutS(#10'=== HV: exception inside the hypervisor ==='#10);
-  PutKV('stack[0]: ', a); PutKV('stack[1]: ', b);
+  PutKV('core         : ', Hv_CoreIdx);
+  PutKV('vector       : ', vec); PutKV('error code   : ', err);
+  PutKV('RIP          : ', rip); PutKV('CS           : ', cs);
+  PutKV('RFLAGS       : ', rfl); PutKV('RSP          : ', rsp);
+  PutKV('(RIP in HV image if inside ', Params[1]);
+  Hv_Halt;
+end;
+
+{ VMREAD/INVEPT thất bại: HV đang sai (trường VMCS không có / không có VMCS hiện hành): dừng thay vì chạy tiếp với rác. }
+procedure Hv_VmFailed(field, kind: QWord); cdecl;
+begin
+  Hv_SpinAcquire(@ConLock);
+  Sink := $3F8;
+  if kind = 0 then PutS(#10'=== HV: VMREAD failed ==='#10) else PutS(#10'=== HV: INVEPT failed ==='#10);
+  PutKV('field/type   : ', field);
   Hv_Halt;
 end;
 

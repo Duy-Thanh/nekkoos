@@ -75,6 +75,7 @@ function  Hv_Vmwrite(field, value: QWord): Cardinal; cdecl; external name 'Hv_Vm
 function  Hv_Launch(hostStackTop, guestRip, guestRsp: QWord): Cardinal; cdecl; external name 'Hv_Launch';
 function  Hv_EntryRsp: QWord; cdecl; external name 'Hv_EntryRsp';
 procedure Hv_Invept(kind: QWord; desc: Pointer); cdecl; external name 'Hv_Invept';
-procedure Hv_HostFault; cdecl; external name 'Hv_HostFault';
+procedure Hv_Ud2; cdecl; external name 'Hv_Ud2';
+function  Hv_HostStubBase: QWord; cdecl; external name 'Hv_HostStubBase';
 implementation
 end.
