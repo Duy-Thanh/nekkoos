@@ -58,6 +58,7 @@ implementation
 procedure Out8(port: Word; value: Byte); cdecl; external name 'Out8';
 function  In8(port: Word): Byte; cdecl; external name 'In8';
 procedure CallKernel(entry, bootInfo: Pointer); cdecl; external name 'CallKernel';
+function  CallHv(entry: Pointer; op: QWord; params: Pointer): QWord; cdecl; external name 'CallHv';
 
 const
   COM1 = $3F8;
@@ -1273,6 +1274,133 @@ begin
 end;
 
 { ==========================================================================
+  HV.EXE (nekkohv): ảnh ELF riêng, nạp và kiểm chữ ký TRƯỚC khi kernel chạy. Tuỳ chọn: thiếu file hoặc
+  chữ ký sai thì kernel vẫn boot, chỉ là không có HV (HV không bao giờ là điều kiện để boot).
+  Giao thức (xem hv_main.pas): HvEntry(0, params) hỏi số trang; HvEntry(1, params) sau ExitBootServices.
+  ========================================================================== }
+{ Đọc cả file vào bộ nhớ pool; trả nil nếu không mở được. }
+function BootReadFile(bs: PEfiBootServices; rootDir: PEfiFileProtocol; name: PWord; var size: QWord): PByte;
+var
+  f: PEfiFileProtocol;
+  infoSize: QWord;
+  infoBuffer, buf: Pointer;
+begin
+  BootReadFile := nil;
+  size := 0;
+  f := nil;
+  if Uefi_FileOpen(rootDir, @f, name, 1, 0) <> 0 then Exit;
+  infoSize := 0;
+  Uefi_FileGetInfo(f, @GUID_FILE_INFO, @infoSize, nil);
+  infoBuffer := nil;
+  Uefi_AllocatePool(bs, 2, infoSize, @infoBuffer);
+  Uefi_FileGetInfo(f, @GUID_FILE_INFO, @infoSize, infoBuffer);
+  size := PEfiFileInfo(infoBuffer)^.FileSize;
+  Uefi_FreePool(bs, infoBuffer);
+  buf := nil;
+  Uefi_AllocatePool(bs, 2, size, @buf);
+  if buf <> nil then Uefi_FileRead(f, @size, buf) else size := 0;
+  Uefi_FileClose(f);
+  BootReadFile := PByte(buf);
+end;
+
+{ RSA-2048/SHA-256 PKCS#1 v1.5 như Kernel.exe.mui, với cùng khoá công khai. }
+function BootVerifySig(bs: PEfiBootServices; data: PByte; len: QWord; sig: PByte): Boolean;
+var
+  hash: array[0..31] of Byte;
+  dec: array[0..255] of Byte;
+  rsaBuffer: Pointer;
+  S_buf, N_buf, Res_buf, tempMul_buf, baseS_buf: PCardinal;
+  i: Integer;
+  ok: Boolean;
+begin
+  BootVerifySig := False;
+  Sha256Compute(data, len, @hash[0]);
+  rsaBuffer := nil;
+  Uefi_AllocatePool(bs, 2, 2048, @rsaBuffer);
+  if rsaBuffer = nil then Exit;
+  S_buf := PCardinal(rsaBuffer);
+  N_buf := S_buf + 64;
+  Res_buf := N_buf + 64;
+  tempMul_buf := Res_buf + 64;
+  baseS_buf := tempMul_buf + 128;
+  RsaVerifySignature(sig, @Boot_PublicKeyN[0], @dec[0], S_buf, N_buf, Res_buf, tempMul_buf, baseS_buf);
+  Uefi_FreePool(bs, rsaBuffer);
+  ok := (dec[0] = $00) and (dec[1] = $01) and (dec[204] = $00);
+  for i := 2 to 203 do
+    if dec[i] <> $FF then ok := False;
+  if (dec[205] <> $30) or (dec[206] <> $31) or (dec[207] <> $30) or (dec[208] <> $0D) or (dec[209] <> $06) or
+     (dec[210] <> $09) or (dec[211] <> $60) or (dec[212] <> $86) or (dec[213] <> $48) or (dec[214] <> $01) or
+     (dec[215] <> $65) or (dec[216] <> $03) or (dec[217] <> $04) or (dec[218] <> $02) or (dec[219] <> $01) or
+     (dec[220] <> $05) or (dec[221] <> $00) or (dec[222] <> $04) or (dec[223] <> $20) then ok := False;
+  for i := 0 to 31 do
+    if dec[224 + i] <> hash[i] then ok := False;
+  BootVerifySig := ok;
+end;
+
+{ Nạp một ELF64 static-PIE đã kiểm chữ ký vào bộ nhớ Reserved dưới 4 GiB (không KASLR). Trả nền và số byte; entry. }
+function BootLoadPie(bs: PEfiBootServices; raw: PByte; fileSize: QWord; var base, bytes, entry: QWord): Boolean;
+var
+  i, j, imageEnd, segOff, segVaddr, segFilesz, segMemsz, relaAddr, relaSize, pages, addr: QWord;
+  ph, rela: PByte;
+  kb: PByte;
+begin
+  BootLoadPie := False;
+  if (fileSize < 64) or (raw[0] <> $7F) or (raw[1] <> Ord('E')) or (raw[2] <> Ord('L')) or (raw[3] <> Ord('F')) or
+     (raw[4] <> 2) or (PWord(raw + 18)^ <> 62) or (PWord(raw + 56)^ = 0) or (PWord(raw + 54)^ < 56) then Exit;
+  entry := PQWord(raw + 24)^;
+  imageEnd := 0;
+  for i := 0 to QWord(PWord(raw + 56)^) - 1 do
+  begin
+    ph := raw + PQWord(raw + 32)^ + i * PWord(raw + 54)^;
+    if PCardinal(ph)^ = 1 then
+    begin
+      segMemsz := PQWord(ph + 40)^; segVaddr := PQWord(ph + 16)^;
+      segFilesz := PQWord(ph + 32)^; segOff := PQWord(ph + 8)^;
+      if (segFilesz > segMemsz) or (segOff + segFilesz > fileSize) or (segVaddr + segMemsz > $4000000) then Exit;
+      if segVaddr + segMemsz > imageEnd then imageEnd := segVaddr + segMemsz;
+    end;
+  end;
+  if imageEnd = 0 then Exit;
+  pages := (imageEnd + 4095) div 4096;
+  addr := QWord($FFFFFFFF);
+  if Uefi_AllocatePages(bs, 1, 0, pages, @addr) <> 0 then Exit;   { AllocateMaxAddress, EfiReservedMemoryType }
+  kb := PByte(addr);
+  for i := 0 to pages * 4096 - 1 do kb[i] := 0;
+  relaAddr := 0; relaSize := 0;
+  for i := 0 to QWord(PWord(raw + 56)^) - 1 do
+  begin
+    ph := raw + PQWord(raw + 32)^ + i * PWord(raw + 54)^;
+    if PCardinal(ph)^ = 1 then
+    begin
+      segOff := PQWord(ph + 8)^; segVaddr := PQWord(ph + 16)^; segFilesz := PQWord(ph + 32)^;
+      for j := 0 to segFilesz - 1 do kb[segVaddr + j] := raw[segOff + j];
+    end
+    else if PCardinal(ph)^ = 2 then
+    begin
+      segVaddr := PQWord(ph + 16)^;
+      j := 0;
+      while (PQWord(kb + segVaddr + j)^ <> 0) and (j < 4096) do
+      begin
+        if PQWord(kb + segVaddr + j)^ = 7 then relaAddr := PQWord(kb + segVaddr + j + 8)^;
+        if PQWord(kb + segVaddr + j)^ = 8 then relaSize := PQWord(kb + segVaddr + j + 8)^;
+        Inc(j, 16);
+      end;
+    end;
+  end;
+  j := 0;
+  while j + 24 <= relaSize do
+  begin
+    rela := kb + relaAddr + j;
+    if ((PQWord(rela + 8)^ and $FFFFFFFF) <> 8) or (PQWord(rela)^ + 8 > imageEnd) then Exit;
+    PQWord(kb + PQWord(rela)^)^ := addr + PQWord(rela + 16)^;
+    Inc(j, 24);
+  end;
+  base := addr;
+  bytes := pages * 4096;
+  BootLoadPie := True;
+end;
+
+{ ==========================================================================
   [GRAPHICS] ACPI BGRT -> BMP -> framebuffer
   ========================================================================== }
 procedure DrawOEMLogo(rsdpAddress: QWord; fb: PCardinal; fbWidth,
@@ -1442,6 +1570,10 @@ var
   fileSystem: PEfiSimpleFileSystem;
   rootDir, kernelFile, bundleFile: PEfiFileProtocol;
   bundleBuf: Pointer;
+  hvRaw, hvSig: PByte;
+  hvSize, hvSigSize, hvBase, hvBytes, hvEntry, hvNeed, hvArena, hvTramp: QWord;
+  hvParams: array[0..11] of QWord;
+  hvLoaded: Boolean;
   bundleBase, bundleSize: QWord;
   openStatus: LongInt;
 
@@ -1946,6 +2078,47 @@ begin
   end;
 
   { ---------------------------------------------------------- }
+  { nekkohv: nạp HV.EXE nếu có và đúng chữ ký, hỏi nó cần bao nhiêu }
+  { trang. Mọi thất bại chỉ có nghĩa là không có HV.               }
+  { ---------------------------------------------------------- }
+  hvLoaded := False;
+  hvArena := 0;
+  hvNeed := 0;
+  hvRaw := BootReadFile(bs, rootDir, U16('HV.EXE'), hvSize);
+  if hvRaw <> nil then
+  begin
+    hvSig := BootReadFile(bs, rootDir, U16('HV.EXE.mui'), hvSigSize);
+    if (hvSig <> nil) and (hvSigSize = 256) and BootVerifySig(bs, hvRaw, hvSize, hvSig) and
+       BootLoadPie(bs, hvRaw, hvSize, hvBase, hvBytes, hvEntry) then
+    begin
+      hvLoaded := True;
+      hvEntry := hvBase + hvEntry;
+      { Trampoline cho lõi phụ ở 0x6000 (dưới 1 MiB); không xin được thì HV chỉ ảo hoá lõi khởi động. }
+      hvTramp := $6000;
+      if Uefi_AllocatePages(bs, 2, 0, 2, @hvTramp) <> 0 then hvTramp := 0;
+      for i := 0 to 11 do hvParams[i] := 0;
+      hvParams[0] := rsdpAddress;
+      hvParams[5] := hvTramp;
+      hvNeed := CallHv(Pointer(hvEntry), 0, @hvParams[0]);
+      if hvNeed <> 0 then
+      begin
+        hvArena := QWord($FFFFFFFF);
+        if Uefi_AllocatePages(bs, 1, 0, hvNeed, @hvArena) <> 0 then hvNeed := 0;
+      end;
+      if hvNeed = 0 then hvArena := 0;
+      Print(conOut, U16('[BOOT] HV image '));
+      PrintHex(conOut, hvBase);
+      Print(conOut, U16(' arena '));
+      PrintHex(conOut, hvArena);
+      Print(conOut, U16(' pages '));
+      PrintHex(conOut, hvNeed);
+      Print(conOut, U16(#13#10));
+    end
+    else
+      Print(conOut, U16('[BOOT] HV.EXE khong hop le, bo qua.'#13#10));
+  end;
+
+  { ---------------------------------------------------------- }
   { Boot contract: build the final memory map, then hand it and  }
   { the resolved video state to the kernel.                     }
   { ---------------------------------------------------------- }
@@ -2116,6 +2289,17 @@ begin
     bootInfo^.MemoryMapSize := finalMemoryMapSize;
     exitStatus := Uefi_ExitBootServices(bs, imageHandle, finalMapKey);
     if exitStatus <> 0 then while true do ;
+  end;
+
+  { nekkohv: ảo hoá mọi lõi tại chỗ; trả về tiếp ngay đây, nhưng đã là guest. }
+  if hvLoaded and (hvArena <> 0) then
+  begin
+    hvParams[0] := QWord(bootInfo);
+    hvParams[1] := hvBase;
+    hvParams[2] := hvBytes;
+    hvParams[3] := hvArena;
+    hvParams[4] := hvNeed * 4096;
+    CallHv(Pointer(hvEntry), 1, @hvParams[0]);
   end;
 
   CallKernel(realEntry, bootInfo);

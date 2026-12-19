@@ -1,0 +1,828 @@
+{ hv_main: nekkohv. Ảnh riêng (HV.EXE), do bootloader nạp và kiểm chữ ký, chạy TRƯỚC kernel: bootloader gọi HvEntry(0) để hỏi cần
+  bao nhiêu trang (0 = không chạy: không bật fw_cfg `opt/nekko_hv` hoặc CPU thiếu VMX/EPT), cấp vùng đó, rồi sau ExitBootServices
+  gọi HvEntry(1): HV ảo hoá mọi lõi tại chỗ và trả về TRONG guest, bootloader nhảy tiếp vào kernel như thường. Ảnh và vùng của HV
+  bị ẩn khỏi guest bằng EPT. Spec: docs/design/hv.md. Lệch spec còn lại: in COM1 (spec: COM2, kênh lệnh chưa làm). }
+unit hv_main;
+{$mode objfpc}{$H-}
+{$TYPEINFO OFF}
+{$M-}
+interface
+{ Trả True nếu kernel đang chạy làm guest của HV sau khi gọi. Thất bại ở bất kỳ bước nào TRƯỚC khi vào guest = False, kernel chạy trần. }
+
+{ params: mảng QWord. op 0 (hỏi): [0]=RSDP [5]=địa chỉ trampoline lõi phụ (0 = không có) -> trả số trang cần.
+  op 1 (vào): [0]=bootInfo [1]=nền ảnh HV [2]=byte ảnh HV [3]=nền vùng [4]=byte vùng [5]=trampoline -> trả 1 nếu đã ảo hoá. }
+function HvMain(op: QWord; argp: PQWord): QWord; cdecl; public name 'HvMain';
+procedure Hv_HandleExit(frame: PQWord); cdecl; public name 'Hv_HandleExit';
+procedure Hv_ApMain(idx: QWord); cdecl; public name 'Hv_ApMain';
+procedure Hv_ResumeFailed; cdecl; public name 'Hv_ResumeFailed';
+procedure Hv_HostException(a, b: QWord); cdecl; public name 'Hv_HostException';
+
+implementation
+
+uses hv_vmx, hv_ept, hv_trace, hv_acpi;
+
+const
+  PAGE = 4096;
+  ARENA_PAGES = 5120;            { 20 MiB }
+  TRACE_BYTES = 4 * 1024 * 1024;
+  EPT_POOL_PAGES = 2048;
+  HOST_STACK_PAGES = 16;
+  MAX_GIB = 512;
+
+const
+  MAX_WATCH = 512;
+  HC_BASE = $4E4B0000;            { VMCALL: rax = HC_BASE + op; op 3 = watch(gpa, lo, hi), op 4 = bảng thread(base, stride, count) }
+  HC_WATCH = HC_BASE + 3;
+  HC_THREADS = HC_BASE + 4;
+  MAX_FLIGHT_DUMPS = 4;
+  PROC_MTF = QWord(1) shl 27;      { monitor trap flag (bit 27; bit 15 là CR3-load exiting) }
+
+var
+  WGpa, WLo, WHi, WOld: array[0..MAX_WATCH - 1] of QWord;
+  WCount: Integer = 0;
+  MtfOk: Boolean = False;
+  WatchOn: Boolean = False;
+  ThrBase: QWord = 0;
+  ThrStride: QWord = 0;
+  ThrCount: QWord = 0;
+  FlightDumps: Integer = 0;
+  CurProc: QWord = 0;
+  PendPage: QWord = QWord($FFFFFFFFFFFFFFFF);
+  PendRip: QWord = 0;
+  InvDesc: array[0..1] of QWord;
+  Active: Boolean = False;
+  ArenaBase: QWord = 0;
+  ArenaBytes: QWord = 0;
+  LastReason: QWord = 0;
+
+{ ---- ra serial thô (COM1): HV không dùng terminal/khoá của kernel ---- }
+
+procedure Out(c: Byte);
+begin
+  if c = 10 then Hv_Out8($3F8, 13);
+  Hv_Out8($3F8, c);
+end;
+
+procedure PutS(s: PChar);
+begin
+  while s^ <> #0 do begin Out(Ord(s^)); Inc(s); end;
+end;
+
+procedure PutHex(v: QWord);
+var i: Integer; d: Byte;
+begin
+  for i := 15 downto 0 do
+  begin
+    d := (v shr (i * 4)) and $F;
+    if d < 10 then Out(48 + d) else Out(55 + d);
+  end;
+end;
+
+procedure PutKV(k: PChar; v: QWord);
+begin
+  PutS(k); PutHex(v); PutS(#10);
+end;
+
+
+{ ---- fw_cfg: có file `name` không ---- }
+
+function FwCfgHas(name: PChar; nameLen: Integer): Boolean;
+var count, i, size: Cardinal; j: Integer; b: Byte; match: Boolean;
+begin
+  FwCfgHas := False;
+  Hv_Out16($510, $19);
+  count := (Cardinal(Hv_In8($511)) shl 24) or (Cardinal(Hv_In8($511)) shl 16) or
+           (Cardinal(Hv_In8($511)) shl 8) or Cardinal(Hv_In8($511));
+  if count > 4096 then Exit;
+  for i := 1 to count do
+  begin
+    size := (Cardinal(Hv_In8($511)) shl 24) or (Cardinal(Hv_In8($511)) shl 16) or
+            (Cardinal(Hv_In8($511)) shl 8) or Cardinal(Hv_In8($511));
+    Hv_In8($511); Hv_In8($511); Hv_In8($511); Hv_In8($511);   { selector, reserved }
+    match := True;
+    for j := 0 to 55 do
+    begin
+      b := Hv_In8($511);
+      if j < nameLen then begin if b <> Ord(name[j]) then match := False; end
+      else if b <> 0 then match := False;
+    end;
+    if match then begin FwCfgHas := True; Exit; end;
+  end;
+end;
+
+{ ---- điều khiển VMX ---- }
+
+function Adjust(msr: Cardinal; want: Cardinal): Cardinal;
+var v: QWord; lo, hi: Cardinal;
+begin
+  v := Hv_ReadMsr(msr);
+  lo := Cardinal(v and $FFFFFFFF); hi := Cardinal(v shr 32);
+  Adjust := (want or lo) and hi;
+end;
+
+procedure W(field, value: QWord);
+begin
+  if Hv_Vmwrite(field, value) <> 0 then
+  begin
+    PutS('HV: vmwrite failed field='); PutHex(field); PutS(#10);
+    Hv_Halt;
+  end;
+end;
+
+function Q(field: QWord): QWord;
+begin
+  Q := Hv_Vmread(field);
+end;
+
+{ Một thanh ghi đoạn của guest = đúng như CPU đang có. vmIdx: ES0 CS1 SS2 DS3 FS4 GS5 LDTR6 TR7. }
+procedure GuestSeg(vmIdx: Integer; readIdx: Cardinal; gdtBase: QWord);
+var sel, lar, lim, ar: Cardinal; base: QWord; d: PByte;
+begin
+  sel := Hv_ReadSel(readIdx) and $FFFF;
+  base := 0; lim := 0; ar := $10000;
+  if (sel and $FFFC) <> 0 then
+  begin
+    lar := Hv_Lar(sel);
+    if lar <> $FFFFFFFF then
+    begin
+      ar := ((lar shr 8) and $FF) or (((lar shr 20) and $F) shl 12);
+      lim := Hv_Lsl(sel);
+    end;
+  end;
+  if vmIdx = 4 then base := Hv_ReadMsr(MSR_FS_BASE);
+  if vmIdx = 5 then base := Hv_ReadMsr(MSR_GS_BASE);
+  if (vmIdx = 7) and ((sel and $FFFC) <> 0) then
+  begin
+    d := PByte(gdtBase + (sel and $FFF8));
+    base := QWord(d[2]) or (QWord(d[3]) shl 8) or (QWord(d[4]) shl 16) or (QWord(d[7]) shl 24) or (QWord(PCardinal(d + 8)^) shl 32);
+  end;
+  if (vmIdx = 7) and ((sel and $FFFC) = 0) then begin ar := $8B; lim := $67; end;   { TR phải dùng được: giả TSS }
+  W(V_GUEST_SEL + vmIdx * 2, sel);
+  W(V_G_LIMIT + vmIdx * 2, lim);
+  W(V_G_AR + vmIdx * 2, ar);
+  W(V_G_BASE + vmIdx * 2, base);
+end;
+
+{ ---- dựng bảng trang host (đồng nhất, 2 MiB) ---- }
+
+function BuildHostPt(pages: PQWord; base: QWord; gib: Cardinal): Cardinal;
+var pml4, pdpt, pd: PQWord; i, j: Cardinal; n: Cardinal;
+begin
+  pml4 := pages;
+  pdpt := PQWord(PByte(pages) + PAGE);
+  for i := 0 to 511 do begin pml4[i] := 0; pdpt[i] := 0; end;
+  pml4[0] := (base + PAGE) or 3;
+  for i := 0 to gib - 1 do
+  begin
+    pd := PQWord(PByte(pages) + (2 + QWord(i)) * PAGE);
+    pdpt[i] := (base + (2 + QWord(i)) * PAGE) or 3;
+    for j := 0 to 511 do pd[j] := ((QWord(i) * 512 + j) * $200000) or $83;
+  end;
+  n := 2 + gib;
+  BuildHostPt := n;
+end;
+
+procedure SetIdtGate(idt: PByte; vec: Integer; handler: QWord);
+var g: PByte;
+begin
+  g := idt + vec * 16;
+  PWord(g)^ := Word(handler and $FFFF);
+  PWord(g + 2)^ := $08;
+  g[4] := 0; g[5] := $8E;
+  PWord(g + 6)^ := Word((handler shr 16) and $FFFF);
+  PCardinal(g + 8)^ := Cardinal(handler shr 32);
+  PCardinal(g + 12)^ := 0;
+end;
+
+{ ---- watchpoint EPT ---- }
+
+procedure EptFlush;
+begin
+  InvDesc[0] := 0; InvDesc[1] := 0;
+  Hv_Invept(2, @InvDesc);
+end;
+
+procedure WatchAdd(gpa, lo, hi: QWord);
+var i: Integer;
+begin
+  if not MtfOk then Exit;
+  for i := 0 to WCount - 1 do
+    if WGpa[i] = gpa then begin WLo[i] := lo; WHi[i] := hi; Exit; end;
+  if WCount >= MAX_WATCH then Exit;
+  WGpa[WCount] := gpa; WLo[WCount] := lo; WHi[WCount] := hi; WOld[WCount] := PQWord(gpa)^;
+  Inc(WCount);
+  Ept_SetPerm(gpa and not QWord(PAGE - 1), PAGE, EPT_R or EPT_X);
+  EptFlush;
+end;
+
+function PageWatched(page: QWord): Boolean;
+var i: Integer; mask, a: QWord; r: Boolean;
+begin
+  mask := not QWord($FFF);
+  r := False;
+  i := 0;
+  while i < WCount do
+  begin
+    a := WGpa[i] and mask;
+    if a = page then r := True;
+    Inc(i);
+  end;
+  PageWatched := r;
+end;
+
+{ ---- trạng thái dùng chung giữa các lõi (đặt xong trước khi đánh thức lõi phụ, sau đó chỉ đọc) ---- }
+
+const
+  MAX_CORES = 64;
+  AP_PAGES = 19;                  { vmxon + vmcs + dữ liệu lõi + 16 trang stack host }
+
+var
+  GPin, GProc, GProc2, GExit, GEntry: Cardinal;
+  GCr0, GCr4, GHostCr3, GGdt, GIdt, GTss, GMsrBm, GEptp: QWord;
+  GRev: Cardinal;
+  GTrueCtl: Boolean;
+  GCr0Fixed0, GCr0Fixed1, GCr4Fixed0, GCr4Fixed1: QWord;
+  CoreVmxon, CoreVmcs, CoreData, CoreStackTop: array[0..MAX_CORES - 1] of QWord;
+  CoreState: array[0..MAX_CORES - 1] of Cardinal;       { 0 chưa, 1 đang vào VMX, 2 thất bại }
+  CoreEntry: array[0..MAX_CORES - 1] of Cardinal;       { điều khiển VM-entry hiện hành của lõi (để đồng bộ bit IA-32e) }
+  NCores: Cardinal = 1;
+  HvLock: Cardinal = 0;
+  TrampBase: QWord = 0;
+  Params: PQWord = nil;
+  NeedPages: QWord = 0;
+  MultiOk: Boolean = False;
+  IdList: array[0..MAX_CORES - 1] of Byte;
+  NIds: Cardinal = 0;
+  BspApic: Byte = 0;
+
+procedure TraceAdd(reason: Word; rip, arg: QWord);
+begin
+  Hv_SpinAcquire(@HvLock);
+  Trace_Add(Hv_Rdtsc, Word(Hv_CoreIdx), reason, rip, arg);
+  Hv_SpinRelease(@HvLock);
+end;
+
+procedure Delay(cycles: QWord);
+var t0: QWord;
+begin
+  t0 := Hv_Rdtsc;
+  while Hv_Rdtsc - t0 < cycles do ;
+end;
+
+{ Bật VMX trên lõi đang chạy và vào chế độ VMX root. False nếu thất bại (đã hoàn tác CR4). }
+function EnterVmx(vmxon: QWord): Boolean;
+var fc, cr0, cr4: QWord;
+begin
+  EnterVmx := False;
+  fc := Hv_ReadMsr(MSR_FEATURE_CONTROL);
+  if (fc and 1) = 0 then Hv_WriteMsr(MSR_FEATURE_CONTROL, fc or 5);
+  if (Hv_ReadMsr(MSR_FEATURE_CONTROL) and 4) = 0 then Exit;
+  cr0 := (Hv_ReadCr0 or GCr0Fixed0) and GCr0Fixed1;
+  Hv_WriteCr0(cr0);
+  cr4 := (Hv_ReadCr4 or $2000 or GCr4Fixed0) and GCr4Fixed1;
+  Hv_WriteCr4(cr4);
+  PCardinal(vmxon)^ := GRev;
+  if Hv_Vmxon(vmxon) <> 0 then begin Hv_WriteCr4(cr4 and not QWord($2000)); Exit; end;
+  EnterVmx := True;
+end;
+
+procedure LeaveVmx;
+begin
+  Hv_Vmxoff;
+  Hv_WriteCr4(Hv_ReadCr4 and not QWord($2000));
+end;
+
+{ Điều khiển VMCS; AP thêm: không IA-32e lúc vào (guest bắt đầu ở real mode). }
+procedure WriteControls(isAp: Boolean; core: Cardinal);
+var ent: Cardinal;
+begin
+  ent := GEntry;
+  if isAp then ent := ent and not Cardinal(1 shl 9);
+  CoreEntry[core] := ent;
+  W(V_PIN, GPin); W(V_PROC, GProc); W(V_PROC2, GProc2); W(V_EXIT_CTL, GExit); W(V_ENTRY_CTL, ent);
+  W(V_EXC_BITMAP, (1 shl 13) or (1 shl 14)); W(V_PF_MASK, 4); W(V_PF_MATCH, 4);
+  W(V_CR3_COUNT, 0); W(V_EXIT_MSR_ST, 0); W(V_EXIT_MSR_LD, 0); W(V_ENTRY_MSR_LD, 0); W(V_ENTRY_INTINFO, 0);
+  W(V_MSR_BITMAP, GMsrBm); W(V_EPTP, GEptp); W(V_LINK, QWord($FFFFFFFFFFFFFFFF));
+  W(V_CR0_MASK, 0); W(V_CR0_SHADOW, GCr0);
+  W(V_CR4_MASK, $2000); W(V_CR4_SHADOW, GCr4 and not QWord($2000));
+end;
+
+{ Trạng thái host: stack/GDT/IDT/bảng trang chung, GS base trỏ tới dữ liệu riêng của lõi. }
+procedure WriteHost(core: Cardinal);
+begin
+  W(V_H_CR0, GCr0); W(V_H_CR3, GHostCr3); W(V_H_CR4, GCr4);
+  W(V_HOST_CS, $08); W(V_HOST_SS, $10); W(V_HOST_DS, $10); W(V_HOST_ES, $10); W(V_HOST_FS, $10); W(V_HOST_GS, $10);
+  W(V_HOST_TR, $18);
+  W(V_H_FS_BASE, 0); W(V_H_GS_BASE, CoreData[core]); W(V_H_TR_BASE, GTss);
+  W(V_H_GDTR_BASE, GGdt); W(V_H_IDTR_BASE, GIdt);
+  W(V_H_SYSENTER_CS, Hv_ReadMsr(MSR_SYSENTER_CS)); W(V_H_SYSENTER_ESP, Hv_ReadMsr(MSR_SYSENTER_ESP));
+  W(V_H_SYSENTER_EIP, Hv_ReadMsr(MSR_SYSENTER_EIP));
+  W(V_H_EFER, Hv_ReadMsr(MSR_EFER));
+end;
+
+{ Trạng thái guest = đúng như CPU đang có (chỉ BSP). }
+procedure GuestFromCpu;
+var g, idtr: array[0..1] of QWord; gdtBase, gdtLim: QWord;
+begin
+  Hv_Sgdt(@g); Hv_Sidt(@idtr);
+  gdtLim := QWord(PWord(@g)^); gdtBase := PQWord(PByte(@g) + 2)^;
+  W(V_G_CR0, GCr0); W(V_G_CR3, Hv_ReadCr3); W(V_G_CR4, GCr4);
+  W(V_G_DR7, $400); W(V_G_DEBUGCTL, 0);
+  W(V_G_EFER, Hv_ReadMsr(MSR_EFER));
+  GuestSeg(0, 3, gdtBase); GuestSeg(1, 0, gdtBase); GuestSeg(2, 1, gdtBase); GuestSeg(3, 2, gdtBase);
+  GuestSeg(4, 4, gdtBase); GuestSeg(5, 5, gdtBase); GuestSeg(6, 7, gdtBase); GuestSeg(7, 6, gdtBase);
+  W(V_G_GDTR_BASE, gdtBase); W(V_G_GDTR_LIM, gdtLim);
+  W(V_G_IDTR_BASE, PQWord(PByte(@idtr) + 2)^); W(V_G_IDTR_LIM, QWord(PWord(@idtr)^));
+  W(V_G_SYSENTER_CS, Hv_ReadMsr(MSR_SYSENTER_CS)); W(V_G_SYSENTER_ESP, Hv_ReadMsr(MSR_SYSENTER_ESP));
+  W(V_G_SYSENTER_EIP, Hv_ReadMsr(MSR_SYSENTER_EIP));
+  W(V_G_INTR, 0); W(V_G_ACTIVITY, 0); W(V_G_PENDING_DBG, 0);
+end;
+
+{ Trạng thái guest của lõi phụ sau INIT (activity 3 = chờ SIPI) hoặc sau SIPI (vector <> 0, activity 0): real mode. }
+procedure GuestReset(vector: QWord; activity: Cardinal);
+var i: Integer; cr0: QWord;
+begin
+  cr0 := ((GCr0Fixed0 and not QWord($80000001)) or $30) and GCr0Fixed1;
+  W(V_G_CR0, cr0); W(V_G_CR3, 0); W(V_G_CR4, (GCr4Fixed0 or $2000) and GCr4Fixed1);
+  W(V_G_DR7, $400); W(V_G_DEBUGCTL, 0); W(V_G_EFER, 0);
+  for i := 0 to 7 do
+  begin
+    W(V_GUEST_SEL + i * 2, 0); W(V_G_LIMIT + i * 2, $FFFF); W(V_G_BASE + i * 2, 0);
+    W(V_G_AR + i * 2, $93);
+  end;
+  W(V_GUEST_SEL + 2, vector shl 8); W(V_G_BASE + 2, vector shl 12); W(V_G_AR + 2, $9B);     { CS }
+  W(V_G_AR + 6 * 2, $10000);                                                                  { LDTR không dùng }
+  W(V_G_AR + 7 * 2, $8B);                                                                     { TR }
+  W(V_G_GDTR_BASE, 0); W(V_G_GDTR_LIM, $FFFF); W(V_G_IDTR_BASE, 0); W(V_G_IDTR_LIM, $FFFF);
+  W(V_G_RIP, 0); W(V_G_RSP, 0); W(V_G_RFLAGS, 2);
+  W(V_G_SYSENTER_CS, 0); W(V_G_SYSENTER_ESP, 0); W(V_G_SYSENTER_EIP, 0);
+  W(V_G_INTR, 0); W(V_G_ACTIVITY, activity); W(V_G_PENDING_DBG, 0);
+end;
+
+{ Lõi phụ: đến từ trampoline ở chế độ 64-bit với stack host riêng. Vào VMX, dựng VMCS và thành guest chờ SIPI. }
+procedure Hv_ApMain(idx: QWord); cdecl;
+var r: Cardinal;
+begin
+  CoreState[idx] := 1;
+  if not EnterVmx(CoreVmxon[idx]) then begin CoreState[idx] := 2; Hv_Halt; end;
+  PCardinal(CoreVmcs[idx])^ := GRev;
+  if (Hv_Vmclear(CoreVmcs[idx]) <> 0) or (Hv_Vmptrld(CoreVmcs[idx]) <> 0) then begin CoreState[idx] := 2; Hv_Halt; end;
+  WriteControls(True, idx);
+  WriteHost(idx);
+  GuestReset(0, 3);
+  r := Hv_ApLaunch(CoreStackTop[idx]);
+  { chỉ tới đây nếu VMLAUNCH thất bại }
+  PutS('HV: AP VMLAUNCH failed, error '); PutHex(Q(V_INSTR_ERR)); PutS(#10);
+  CoreState[idx] := 2;
+  Hv_Halt;
+end;
+
+procedure IcrSend(apic: Byte; lo: Cardinal);
+var base: QWord;
+begin
+  base := Hv_ReadMsr($1B) and $FFFFF000;
+  Hv_Mmio32W(base + $310, Cardinal(apic) shl 24);
+  Hv_Mmio32W(base + $300, lo);
+  while (Hv_Mmio32R(base + $300) and $1000) <> 0 do ;
+end;
+
+{ Đánh thức từng lõi phụ vào trampoline của HV; mỗi lõi vào VMX rồi chờ SIPI của guest. Trả số lõi vào được. }
+function WakeAps(ids: PByte; nIds: Cardinal; bspApic: Byte; hostPt: QWord): Cardinal;
+var saved, t0: QWord; i, idx: Cardinal; blob: PByte; blen: QWord; up: Cardinal;
+begin
+  up := 0; idx := 1;
+  blob := PByte(Hv_TrampPtr); blen := Hv_TrampLen;
+  saved := Hv_ReadCr3;
+  Hv_WriteCr3(hostPt);                      { bảng host ánh xạ APIC (UC) và mọi RAM }
+  for i := 0 to blen - 1 do PByte(TrampBase)[i] := blob[i];
+  for i := 0 to nIds - 1 do
+  begin
+    if ids[i] = bspApic then Continue;
+    if idx >= NCores then Break;
+    PQWord(TrampBase + $F00)^ := hostPt;
+    PQWord(TrampBase + $F08)^ := QWord(@Hv_ApMain);
+    PQWord(TrampBase + $F10)^ := CoreStackTop[idx];
+    PQWord(TrampBase + $F18)^ := idx;
+    PCardinal(TrampBase + $F20)^ := 0;
+    CoreState[idx] := 0;
+    IcrSend(ids[i], $4500);                 { INIT }
+    Delay(30000000);
+    IcrSend(ids[i], $4600 or (TrampBase shr 12));   { một SIPI: lần hai sẽ thành SIPI-exit của lõi đã vào guest }
+    t0 := Hv_Rdtsc;
+    while (PCardinal(TrampBase + $F20)^ = 0) and (Hv_Rdtsc - t0 < 400000000) do ;
+    t0 := Hv_Rdtsc;
+    while (CoreState[idx] = 0) and (Hv_Rdtsc - t0 < 400000000) do ;
+    Delay(20000000);                        { cho VMLAUNCH xong hoặc báo lỗi }
+    if CoreState[idx] = 1 then begin Inc(up); Inc(idx); end
+    else begin PutS('HV: AP did not reach VMX, apic id '); PutHex(ids[i]); PutS(#10); end;
+  end;
+  Hv_WriteCr3(saved);
+  WakeAps := up;
+end;
+
+{ Hỏi: máy này chạy được HV không, và cần bao nhiêu trang. Chỉ ghi nhận, chưa đổi trạng thái CPU. }
+function Plan(rsdp: QWord): QWord;
+var cpu: array[0..3] of Cardinal; basic, fc, ept: QWord; skipped: Cardinal;
+begin
+  Plan := 0;
+  if not FwCfgHas('opt/nekko_hv', 12) then Exit;
+  PutS('HV: enabled by fw_cfg, probing VT-x'#10);
+  Hv_Cpuid(1, 0, @cpu);
+  if (cpu[2] and (1 shl 5)) = 0 then begin PutS('HV: CPU has no VMX, running bare'#10); Exit; end;
+  fc := Hv_ReadMsr(MSR_FEATURE_CONTROL);
+  if (fc and 1) = 0 then
+  begin
+    Hv_WriteMsr(MSR_FEATURE_CONTROL, fc or 5);
+    fc := Hv_ReadMsr(MSR_FEATURE_CONTROL);
+  end;
+  if (fc and 4) = 0 then begin PutS('HV: VMX disabled by firmware lock, running bare'#10); Exit; end;
+  basic := Hv_ReadMsr(MSR_VMX_BASIC);
+  GTrueCtl := (basic and (QWord(1) shl 55)) <> 0;
+  GRev := Cardinal(basic and $7FFFFFFF);
+  ept := Hv_ReadMsr(MSR_EPT_CAP);
+  if ((ept and (1 shl 6)) = 0) or ((ept and (1 shl 14)) = 0) or ((ept and (1 shl 16)) = 0) then
+  begin PutS('HV: EPT (4-level, WB, 2MiB) not supported, running bare'#10); Exit; end;
+  GCr0Fixed0 := Hv_ReadMsr(MSR_CR0_FIXED0); GCr0Fixed1 := Hv_ReadMsr(MSR_CR0_FIXED1);
+  GCr4Fixed0 := Hv_ReadMsr(MSR_CR4_FIXED0); GCr4Fixed1 := Hv_ReadMsr(MSR_CR4_FIXED1);
+  WatchOn := FwCfgHas('opt/nekko_hvwatch', 17);
+  BspApic := Byte(cpu[1] shr 24);
+
+  NIds := 0; skipped := 0; MultiOk := False;
+  if (not WatchOn) and (TrampBase <> 0) then
+  begin
+    NIds := Acpi_CpuApicIds(rsdp, @IdList, MAX_CORES, skipped);
+    MultiOk := (NIds > 1) and (skipped = 0) and ((Hv_ReadMsr($1B) and (1 shl 10)) = 0);   { xAPIC, mọi id <= 254 }
+  end;
+  NCores := 1;
+  if MultiOk then NCores := NIds;
+  PutS('HV: cores to virtualize = '); PutHex(NCores); PutS(#10);
+  Plan := ARENA_PAGES + QWord(AP_PAGES) * (NCores - 1);
+end;
+
+function Enter: Boolean;
+var
+  bootInfo, ept: QWord;
+  mapPtr: PByte; mapSize, descSize: QWord;
+  i, n: QWord;
+  maxTop, top, start, np: QWord;
+  gib: Cardinal;
+  typ: Cardinal;
+  off: QWord;
+  vmxon, vmcs, msrbm, gdt, idt, tss, stack, hostPt, traceMem, eptPool, cdata: QWord;
+  hostGdt: PQWord;
+  desc: PByte;
+  r, up, k: Cardinal;
+  proc2want: Cardinal;
+  multi: Boolean;
+begin
+  Enter := False;
+  bootInfo := Params[0];
+  ArenaBase := Params[3]; ArenaBytes := Params[4];
+  mapPtr := PByte(PQWord(bootInfo + 32)^); mapSize := PQWord(bootInfo + 40)^; descSize := PQWord(bootInfo + 48)^;
+  multi := MultiOk;
+  if ArenaBase + ArenaBytes > QWord($100000000) then multi := False;   { trampoline chỉ nạp được CR3 32 bit }
+  if (not multi) and (NCores > 1) then NCores := 1;
+
+  { vùng của HV phải là bộ nhớ sạch }
+  for i := 0 to ArenaBytes div 8 - 1 do PQWord(ArenaBase)[i] := 0;
+
+  maxTop := 0;
+  n := mapSize div descSize;
+  for i := 0 to n - 1 do
+  begin
+    desc := mapPtr + i * descSize;
+    start := PQWord(desc + 8)^; np := PQWord(desc + 24)^;
+    top := start + np * PAGE;
+    if top > maxTop then maxTop := top;
+  end;
+  if maxTop > QWord(MAX_GIB) * $40000000 then maxTop := QWord(MAX_GIB) * $40000000;
+  gib := Cardinal((maxTop + $3FFFFFFF) shr 30);
+  if gib = 0 then gib := 1;
+  if gib < 4 then gib := 4;               { bảng host phải phủ cả vùng APIC (dưới 4 GiB) }
+
+  PutS('HV: arena base '); PutHex(ArenaBase); PutS(' bytes '); PutHex(ArenaBytes); PutS(#10);
+  off := 0;
+  vmxon := ArenaBase + off; off := off + PAGE;
+  vmcs := ArenaBase + off; off := off + PAGE;
+  msrbm := ArenaBase + off; off := off + PAGE;
+  gdt := ArenaBase + off; off := off + PAGE;
+  idt := ArenaBase + off; off := off + PAGE;
+  tss := ArenaBase + off; off := off + PAGE;
+  cdata := ArenaBase + off; off := off + PAGE;
+  stack := ArenaBase + off; off := off + QWord(HOST_STACK_PAGES) * PAGE;
+  hostPt := ArenaBase + off; off := off + (2 + QWord(gib)) * PAGE;
+  traceMem := ArenaBase + off; off := off + TRACE_BYTES;
+  eptPool := ArenaBase + off; off := off + QWord(EPT_POOL_PAGES) * PAGE;
+  CoreVmxon[0] := vmxon; CoreVmcs[0] := vmcs; CoreData[0] := cdata; CoreStackTop[0] := stack + QWord(HOST_STACK_PAGES) * PAGE - 64;
+  PQWord(cdata)^ := 0;
+  for k := 1 to NCores - 1 do
+  begin
+    CoreVmxon[k] := ArenaBase + off; off := off + PAGE;
+    CoreVmcs[k] := ArenaBase + off; off := off + PAGE;
+    CoreData[k] := ArenaBase + off; off := off + PAGE;
+    PQWord(CoreData[k])^ := k;
+    off := off + QWord(HOST_STACK_PAGES) * PAGE;
+    CoreStackTop[k] := ArenaBase + off - 64;
+  end;
+  if off > ArenaBytes then begin PutS('HV: arena too small'#10); Exit; end;
+
+  Trace_Init(Pointer(traceMem), TRACE_BYTES);
+  BuildHostPt(PQWord(hostPt), hostPt, gib);
+
+  hostGdt := PQWord(gdt);
+  hostGdt[0] := 0;
+  hostGdt[1] := QWord($00AF9B000000FFFF);
+  hostGdt[2] := QWord($00CF93000000FFFF);
+  hostGdt[3] := (QWord($67)) or ((tss and $FFFFFF) shl 16) or (QWord($8B) shl 40) or (((tss shr 24) and $FF) shl 56);
+  hostGdt[4] := tss shr 32;
+  for i := 0 to 255 do SetIdtGate(PByte(idt), Integer(i), QWord(@Hv_HostFault));
+
+  { EPT }
+  Ept_Init(Pointer(eptPool), eptPool, EPT_POOL_PAGES);
+  if Ept_MapRange(0, QWord(MAX_GIB) * $40000000, EPT_RWX, EPT_MT_UC) <> EPT_OK then
+  begin PutS('HV: EPT pool exhausted (base)'#10); Exit; end;
+  for i := 0 to n - 1 do
+  begin
+    desc := mapPtr + i * descSize;
+    typ := PCardinal(desc)^;
+    if ((typ >= 1) and (typ <= 7)) or (typ = 9) or (typ = 10) then
+    begin
+      start := PQWord(desc + 8)^; np := PQWord(desc + 24)^;
+      if (start + np * PAGE <= QWord(MAX_GIB) * $40000000) and (np > 0) then
+        if Ept_MapRange(start, np * PAGE, EPT_RWX, EPT_MT_WB) <> EPT_OK then
+        begin PutS('HV: EPT pool exhausted (ram)'#10); Exit; end;
+    end;
+  end;
+  Ept_SetPerm(ArenaBase, ArenaBytes, 0);                { vùng của HV: guest không thấy }
+  Ept_SetPerm(Params[1], Params[2], 0);                 { ảnh của HV }
+  GEptp := Ept_Pointer; GMsrBm := msrbm; GHostCr3 := hostPt; GGdt := gdt; GIdt := idt; GTss := tss;
+
+  { điều khiển (tính một lần, dùng cho mọi lõi) }
+  GCr0 := (Hv_ReadCr0 or GCr0Fixed0) and GCr0Fixed1;
+  GCr4 := (Hv_ReadCr4 or $2000 or GCr4Fixed0) and GCr4Fixed1;
+  proc2want := (1 shl 1) or (1 shl 3) or (1 shl 12) or (1 shl 20);
+  if multi then proc2want := proc2want or (1 shl 7);             { unrestricted guest: lõi phụ bắt đầu ở real mode }
+  if GTrueCtl then begin GPin := Adjust(MSR_TRUE_PIN, 0); GProc := Adjust(MSR_TRUE_PROC, (1 shl 15) or (1 shl 28) or (1 shl 31)); end
+  else begin GPin := Adjust(MSR_PIN, 0); GProc := Adjust(MSR_PROC, (1 shl 15) or (1 shl 28) or (1 shl 31)); end;
+  GProc2 := Adjust(MSR_PROC2, proc2want);
+  if GTrueCtl then begin
+    GExit := Adjust(MSR_TRUE_EXIT, (1 shl 9) or (1 shl 20) or (1 shl 21));
+    GEntry := Adjust(MSR_TRUE_ENTRY, (1 shl 9) or (1 shl 15));
+  end else begin
+    GExit := Adjust(MSR_EXIT, (1 shl 9) or (1 shl 20) or (1 shl 21));
+    GEntry := Adjust(MSR_ENTRY, (1 shl 9) or (1 shl 15));
+  end;
+  ept := Hv_ReadMsr(MSR_PROC);
+  MtfOk := WatchOn and (((GProc and PROC_MTF) <> 0) or (((ept shr 32) and PROC_MTF) <> 0));
+  CurProc := GProc;
+  if ((GProc2 and 2) = 0) or ((GProc and (1 shl 31)) = 0) or (multi and ((GProc2 and (1 shl 7)) = 0)) then
+  begin
+    if multi and ((GProc2 and (1 shl 7)) = 0) then begin PutS('HV: no unrestricted guest, virtualizing the boot core only'#10); multi := False; NCores := 1; end
+    else begin PutS('HV: required controls unavailable, running bare'#10); Exit; end;
+  end;
+
+  { đánh thức các lõi phụ trước khi BSP vào guest (BSP còn ở chế độ thường nên chạm APIC trực tiếp được) }
+  if multi then
+  begin
+    up := WakeAps(@IdList, NIds, BspApic, hostPt);
+    PutS('HV: application processors under HV = '); PutHex(up); PutS(#10);
+  end;
+
+  { BSP }
+  if not EnterVmx(vmxon) then begin PutS('HV: VMXON failed, running bare'#10); Exit; end;
+  PCardinal(vmcs)^ := GRev;
+  if (Hv_Vmclear(vmcs) <> 0) or (Hv_Vmptrld(vmcs) <> 0) then
+  begin PutS('HV: VMCS load failed'#10); LeaveVmx; Exit; end;
+  WriteControls(False, 0);
+  WriteHost(0);
+  GuestFromCpu;
+
+  PutS('HV: launching, kernel becomes the guest'#10);
+  Active := True;
+  r := Hv_Launch(CoreStackTop[0], PQWord(Hv_EntryRsp)^, Hv_EntryRsp + 8);   { guest = bootloader, ngay sau lệnh gọi HvEntry }
+  if r <> 0 then
+  begin
+    PutS('HV: VMLAUNCH failed, VM-instruction error '); PutHex(Q(V_INSTR_ERR)); PutS(#10);
+    Active := False;
+    LeaveVmx;
+    Exit;
+  end;
+  Enter := True;
+end;
+
+function HvMain(op: QWord; argp: PQWord): QWord; cdecl;
+begin
+  HvMain := 0;
+  Params := argp;
+  if op = 0 then
+  begin
+    TrampBase := argp[5];
+    NeedPages := Plan(argp[0]);
+    HvMain := NeedPages;
+  end
+  else if (op = 1) and (NeedPages <> 0) then
+  begin
+    if Enter then HvMain := 1;
+  end;
+end;
+
+{ ---- xử lý VM-exit ---- }
+
+procedure DumpAndHalt(frame: PQWord; why: PChar);
+var i: Cardinal; tsc, rip, arg: QWord; core, reason: Word;
+begin
+  PutS(#10'=== HV: '); PutS(why); PutS(' ==='#10);
+  PutKV('exit reason  : ', Q(V_EXIT_REASON));
+  PutKV('qualification: ', Q(V_QUAL));
+  PutKV('guest phys   : ', Q(V_GPA));
+  PutKV('guest RIP    : ', Q(V_G_RIP));
+  PutKV('guest RSP    : ', Q(V_G_RSP));
+  PutKV('guest RFLAGS : ', Q(V_G_RFLAGS));
+  PutKV('guest CR0    : ', Q(V_G_CR0));
+  PutKV('guest CR3    : ', Q(V_G_CR3));
+  PutKV('guest CR4    : ', Q(V_G_CR4));
+  PutKV('instr error  : ', Q(V_INSTR_ERR));
+  PutKV('RAX          : ', frame[0]); PutKV('RCX          : ', frame[1]); PutKV('RDX          : ', frame[2]);
+  PutKV('RBX          : ', frame[3]); PutKV('RBP          : ', frame[4]); PutKV('RSI          : ', frame[5]);
+  PutKV('RDI          : ', frame[6]);
+  PutS('last exits (newest first): reason rip arg'#10);
+  for i := 0 to 15 do
+    if Trace_Get(i, tsc, core, reason, rip, arg) then
+    begin PutHex(reason); Out(32); PutHex(rip); Out(32); PutHex(arg); PutS(#10); end;
+  PutKV('total exits  : ', Trace_Count);
+  Hv_Halt;
+end;
+
+
+const
+  REGMAP: array[0..15] of Integer = (0, 1, 2, 3, -1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14);
+
+{ Hộp đen: trạng thái guest, 48 lần chuyển CR3/ngoại lệ gần nhất, và 64 byte đầu của mọi ô thread đang sống. }
+procedure FlightDump(frame: PQWord; title: PChar; vec: QWord);
+var i: Cardinal; j: QWord; tsc, rip, arg: QWord; core, reason: Word; p: PQWord;
+begin
+  PutS(#10'=== HV flight dump: '); PutS(title); PutS(' ==='#10);
+  PutKV('vector       : ', vec);
+  PutKV('fault addr   : ', Q(V_QUAL));
+  PutKV('error code   : ', Q(V_EXIT_INTERR));
+  PutKV('guest RIP    : ', Q(V_G_RIP)); PutKV('guest RSP    : ', Q(V_G_RSP));
+  PutKV('guest CR3    : ', Q(V_G_CR3)); PutKV('guest CS     : ', Q(V_GUEST_SEL + 2));
+  PutKV('RAX          : ', frame[0]); PutKV('RCX          : ', frame[1]); PutKV('RDX          : ', frame[2]);
+  PutKV('RBX          : ', frame[3]); PutKV('RBP          : ', frame[4]); PutKV('RSI          : ', frame[5]);
+  PutKV('RDI          : ', frame[6]);
+  PutS('last events (newest first): reason rip arg   [28 = mov to CR3, 2000+n = exception n]'#10);
+  for i := 0 to 47 do
+    if Trace_Get(i, tsc, core, reason, rip, arg) then
+    begin PutHex(reason); Out(32); PutHex(rip); Out(32); PutHex(arg); Out(32); PutHex(tsc); PutS(#10); end;
+  if (ThrBase <> 0) and (ThrStride <> 0) then
+  begin
+    PutS('thread table (slot: q0=Rsp q1=flags q2 q3 q4 q5=KStackTop q6=AddrSpace):'#10);
+    for j := 0 to ThrCount - 1 do
+    begin
+      p := PQWord(ThrBase + j * ThrStride);
+      if (PByte(p)[8] <> 0) then
+      begin
+        PutHex(j); PutS(': ');
+        for i := 0 to 6 do begin PutHex(p[i]); Out(32); end;
+        PutS(#10);
+      end;
+    end;
+  end;
+end;
+
+procedure Skip(len: QWord);
+begin
+  W(V_G_RIP, Q(V_G_RIP) + Q(V_EXIT_ILEN));
+end;
+
+procedure Hv_HandleExit(frame: PQWord); cdecl;
+var
+  reason, leaf, sub, gpa, nv, info, vec, qual: QWord; regIdx: Cardinal;
+  i: Integer; c0, ent: Cardinal;
+  c: array[0..3] of Cardinal;
+begin
+  reason := Q(V_EXIT_REASON);
+  if ((reason and $FFFF) <> 0) and ((reason and $FFFF) <> 28) then   { 0 và 28 tự ghi mục riêng, có thêm thông tin }
+    TraceAdd(Word(reason and $FFFF), Q(V_G_RIP), Q(V_QUAL));
+  LastReason := reason;
+  if (reason and $80000000) <> 0 then DumpAndHalt(frame, 'VM-entry failure');
+  case reason and $FFFF of
+    0: begin                          { ngoại lệ trong bộ lọc: #PF user, #GP }
+      info := Q(V_EXIT_INTINFO); vec := info and $FF;
+      TraceAdd(Word($2000 + vec), Q(V_G_RIP), Q(V_QUAL));
+      if FlightDumps < MAX_FLIGHT_DUMPS then
+      begin
+        Inc(FlightDumps);
+        if vec = 14 then FlightDump(frame, 'user page fault', vec) else FlightDump(frame, 'general protection fault', vec);
+      end;
+      if vec = 14 then Hv_WriteCr2(Q(V_QUAL));
+      W(V_ENTRY_ERR, Q(V_EXIT_INTERR));
+      W(V_ENTRY_INTINFO, QWord($80000000) or (3 shl 8) or vec or (info and (1 shl 11)));   { tiêm lại đúng ngoại lệ đó }
+    end;
+    28: begin                         { MOV tới CR3 }
+      qual := Q(V_QUAL);
+      if (qual and $3F) <> 3 then DumpAndHalt(frame, 'unexpected control-register access');
+      regIdx := (qual shr 8) and $F;
+      if REGMAP[regIdx] < 0 then nv := Q(V_G_RSP) else nv := frame[REGMAP[regIdx]];
+      TraceAdd(28, Q(V_G_RIP), nv);
+      W(V_G_CR3, nv and not (QWord(1) shl 63));
+      Skip(0);
+    end;
+    10: begin                         { CPUID }
+      leaf := frame[0] and $FFFFFFFF; sub := frame[1] and $FFFFFFFF;
+      if leaf = $40000000 then
+      begin
+        c[0] := $40000000; c[1] := $6B6B654E; c[2] := $0056486F; c[3] := 0;   { "Nekk" "oHV" }
+      end
+      else
+      begin
+        Hv_Cpuid(Cardinal(leaf), Cardinal(sub), @c);
+        if leaf = 1 then c[2] := (c[2] or (Cardinal(1) shl 31)) and not (Cardinal(1) shl 5);
+      end;
+      frame[0] := c[0]; frame[3] := c[1]; frame[1] := c[2]; frame[2] := c[3];
+      Skip(0);
+    end;
+    55: begin                         { XSETBV }
+      Hv_Xsetbv(Cardinal(frame[1] and $FFFFFFFF), (frame[2] shl 32) or (frame[0] and $FFFFFFFF));
+      Skip(0);
+    end;
+    13: begin Hv_Wbinvd; Skip(0); end;                { INVD -> WBINVD (an toàn hơn) }
+    18: begin                          { VMCALL: hypercall }
+      if frame[0] = HC_WATCH then begin if WatchOn then WatchAdd(frame[6], frame[5], frame[2]); frame[0] := 0; end
+      else if frame[0] = HC_THREADS then begin ThrBase := frame[6]; ThrStride := frame[5]; ThrCount := frame[2]; frame[0] := 0; end
+      else frame[0] := QWord($FFFFFFFFFFFFFFFF);
+      Skip(0);
+    end;
+    19..27: W(V_ENTRY_INTINFO, $80000306);            { lệnh VMX của guest: #UD }
+    2: DumpAndHalt(frame, 'TRIPLE FAULT');
+    48: begin                         { EPT violation }
+      gpa := Q(V_GPA) and not QWord(PAGE - 1);
+      if ((Q(V_QUAL) and 2) <> 0) and MtfOk and PageWatched(gpa) then
+      begin
+        { ghi vào trang có watchpoint: cho đúng một lệnh chạy, rồi MTF-exit để so giá trị }
+        for i := 0 to WCount - 1 do
+          if (WGpa[i] and not QWord(PAGE - 1)) = gpa then WOld[i] := PQWord(WGpa[i])^;
+        PendPage := gpa; PendRip := Q(V_G_RIP);
+        Ept_SetPerm(gpa, PAGE, EPT_RWX);
+        EptFlush;
+        CurProc := CurProc or PROC_MTF; W(V_PROC, CurProc);
+      end
+      else begin
+        PutKV('dbg WCount   : ', WCount); PutKV('dbg MtfOk    : ', Ord(MtfOk)); PutKV('dbg gpa page : ', gpa); PutKV('dbg qual&2   : ', Q(V_QUAL) and 2); PutKV('dbg watched  : ', Ord(PageWatched(gpa)));
+        if WCount > 0 then PutKV('dbg WGpa[0]  : ', WGpa[0]);
+        DumpAndHalt(frame, 'EPT violation (guest touched hidden/unmapped memory)');
+      end;
+    end;
+    37: begin                         { MTF: lệnh ghi đã xong }
+      CurProc := CurProc and not PROC_MTF; W(V_PROC, CurProc);
+      Ept_SetPerm(PendPage, PAGE, EPT_R or EPT_X);
+      EptFlush;
+      for i := 0 to WCount - 1 do
+        if (WGpa[i] and not QWord(PAGE - 1)) = PendPage then
+        begin
+          nv := PQWord(WGpa[i])^;
+          if nv <> WOld[i] then
+          begin
+            TraceAdd($1000, PendRip, nv);
+            if (WHi[i] <> 0) and (nv <> 0) and ((nv < WLo[i]) or (nv > WHi[i])) then
+            begin
+              PutS(#10'WATCH: value outside allowed range'#10);
+              PutKV('watched addr : ', WGpa[i]); PutKV('old value    : ', WOld[i]); PutKV('new value    : ', nv);
+              PutKV('range lo     : ', WLo[i]); PutKV('range hi     : ', WHi[i]); PutKV('writer RIP   : ', PendRip);
+              DumpAndHalt(frame, 'WATCH assertion failed');
+            end;
+          end;
+        end;
+      PendPage := QWord($FFFFFFFFFFFFFFFF);
+    end;
+    49: DumpAndHalt(frame, 'EPT misconfiguration');
+    3: GuestReset(0, 3);              { INIT: lõi về trạng thái chờ SIPI }
+    4: begin                          { SIPI: lõi bắt đầu ở real mode tại vector << 12 }
+      vec := Q(V_QUAL) and $FF;
+      GuestReset(vec, 0);
+      for i := 0 to 14 do frame[i] := 0;
+    end;
+  else
+    DumpAndHalt(frame, 'unhandled VM-exit');
+  end;
+  { VM-entry IA-32e phải khớp EFER.LMA của guest (lõi phụ đi từ real mode lên long mode mà không qua exit) }
+  c0 := Cardinal(Hv_CoreIdx);
+  ent := CoreEntry[c0];
+  if ((Q(V_G_EFER) shr 10) and 1) <> 0 then ent := ent or (Cardinal(1) shl 9) else ent := ent and not (Cardinal(1) shl 9);
+  if ent <> CoreEntry[c0] then begin CoreEntry[c0] := ent; W(V_ENTRY_CTL, ent); end;
+end;
+
+procedure Hv_ResumeFailed; cdecl;
+begin
+  PutS('HV: VMRESUME failed, error '); PutHex(Q(V_INSTR_ERR)); PutS(#10);
+  Hv_Halt;
+end;
+
+procedure Hv_HostException(a, b: QWord); cdecl;
+begin
+  PutS(#10'=== HV: exception inside the hypervisor ==='#10);
+  PutKV('stack[0]: ', a); PutKV('stack[1]: ', b);
+  Hv_Halt;
+end;
+
+end.

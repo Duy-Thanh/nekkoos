@@ -70,6 +70,8 @@ var
   { Thread id of the console server (0 = none): while set, text goes to its ring
     instead of onto the screen. Cleared when that thread ends. }
   kstate_ConsoleDaemonId: Cardinal = 0;
+  { Gỡ lỗi: nếu khác nil là procedure(op, a, b, c: QWord) cdecl của hypervisor. op 3 = ô Rsp của thread + khoảng stack kernel hợp lệ, op 4 = bảng thread (đầu, độ dài một ô, số ô). }
+  kstate_DebugHook: Pointer = nil;
 
 { ── Scheduler state that non-scheduler modules need to observe ─────────────
 
