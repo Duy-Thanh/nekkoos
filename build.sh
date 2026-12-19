@@ -141,6 +141,7 @@ link_app dsrv.exe      build/user/dsrv_app.o      build/user/app_api.o build/use
 link_app explorer.exe  build/user/explorer_app.o  build/user/app_api.o build/user/fs_client.o build/user/libc.o build/user/kstring.o
 link_app memtest.exe   build/user/memtest_app.o   build/user/app_api.o build/user/kstring.o
 link_app isotest.exe   build/user/isotest_app.o   build/user/app_api.o build/user/kstring.o
+link_app hvtest.exe    build/user/hvtest_app.o    build/user/app_api.o build/user/kstring.o
 link_app rpctest.exe   build/user/rpctest_app.o   build/user/app_api.o build/user/kstring.o
 link_app stresstest.exe build/user/stress_app.o  build/user/app_api.o build/user/libc.o
 link_app acpi.exe       build/user/acpi_app.o      build/user/app_api.o build/user/kstring.o build/user/acpi_parse.o build/user/fpc_runtime.o
@@ -245,6 +246,7 @@ mcopy -i hdd.img stresstest.exe ::/
 mcopy -i hdd.img Mouse.exe ::/
 mcopy -i hdd.img memtest.exe ::/
 mcopy -i hdd.img isotest.exe ::/
+mcopy -i hdd.img hvtest.exe ::/
 mcopy -i hdd.img rpctest.exe ::/
 mcopy -i hdd.img explorer.exe ::/
 

@@ -113,3 +113,32 @@ Còn thiếu so với spec:
 - RISC-V/ARM64 (H5), lõi x2APIC (HV quay về chỉ ảo hoá lõi khởi động).
 
 Lỗi kernel đã lộ nhờ HV: `Vmm_MapPageIn` coi lá 2 MiB/1 GiB là bảng trang (ghi PTE vào RAM thật). Đã sửa.
+
+### 12.1 Rà soát toàn bộ (2026-12-19): đã sửa
+
+- Đa lõi: `INVEPT` chỉ xoá TLB lõi hiện tại ⇒ mỗi lần đổi bảng EPT tăng một "thế hệ", mỗi lõi tự `INVEPT` ở exit kế tiếp (watch/COM2 bật thêm đồng hồ ưu tiên để mọi lõi thoát đều đặn).
+- Trạng thái lõi phụ: trước đây "đang vào VMX" bị đọc như thành công; nay lõi đặt 3 ngay trước `VMLAUNCH` (hỏng thì tự đổi 2). `IcrSend` có giới hạn thời gian. Trampoline xoá CD/NW (sau INIT cache tắt ⇒ chạy cực chậm).
+- Bảng trang host: trang 2 MiB không thuộc RAM (APIC, MMIO) nay là PCD|PWT (không cache); trước đây tất cả WB.
+- Mất sự kiện: exit xảy ra giữa lúc chuyển một ngắt/ngoại lệ mà HV không tiêm gì ⇒ HV tiêm lại sự kiện từ IDT-vectoring info.
+- Dump: một khoá màn hình ngăn các lõi in xen kẽ; dump đủ r8–r15, đoạn, GDTR/IDTR, vectoring info, RIP/RSP thuộc vùng nào, 64 byte mã tại RIP và 128 byte stack tại RSP (dịch qua CR3 guest, chỉ đọc RAM thường). `dump`/`translate`/`regs` dùng chung.
+- Đọc bộ nhớ guest chỉ khi EPT báo RAM thường (WB, đọc được): không đọc MMIO (đọc có tác dụng phụ) và không đọc vùng HV.
+- Guest chạm vùng HV (ảnh/vùng): không dừng cả máy nữa; ghi vết, dump (tối đa 8 lần) và tiêm #GP(0) vào đúng lệnh đó.
+- COM2 (0x2F8–0x2FF) bị giấu khỏi guest bằng bitmap I/O khi bật `opt/nekko_hvdebug` (đọc = 0xFF, ghi bị bỏ).
+- Đồng hồ ưu tiên không còn ghi vào vòng vết.
+
+### 12.2 Chủ ý khác spec / chưa làm
+
+- **Bật theo opt-in** (`opt/nekko_hv`) thay vì tắt theo `opt/nekko_nohv`: chặt hơn, mặc định kernel chạy trần.
+- Ngoại lệ #DF không bị bắt riêng (triple fault vẫn có dump); chỉ #PF user-mode và #GP bị lọc. MSR liên quan VMX không bị chặn (CPUID đã giấu VMX).
+- Hypercall 3 `ProtectRange` (H4) chờ R2 (`mm_space`): cần biết đâu là mã/bảng trang của kernel.
+- Chỉ xAPIC và Intel VT-x (không SVM, không x2APIC; lõi x2APIC ⇒ chỉ ảo hoá lõi khởi động). UART COM2 cố định (máy thật cần cổng khác: H5).
+- Một lõi phụ không vào được VMX thì dừng trong HV và kernel không khởi động được nó (SMP thiếu lõi).
+
+### 12.3 Rà soát đợt hai
+
+- `Hv_HostFault` cũ mù vector và lệch stack: nay mỗi vector có đoạn 16 byte riêng (`Hv_HostStubs + vec*16`) đẩy mã lỗi giả (nếu CPU không đẩy) và số vector; `Hv_HostCommon` căn stack 16 trước khi gọi `Hv_HostException(vec, err, rip, cs, rflags, rsp)`. Kiểm bằng lệnh COM2 `hostfault` (ud2 trong host ⇒ vector 6 + RIP thật).
+- `Hv_Vmread`/`Hv_Invept` nay kiểm CF/ZF; thất bại ⇒ `Hv_VmFailed` in và dừng (không chạy tiếp với rác / TLB EPT cũ).
+- Trampoline + hộp thư (chứa CR3 và stack của HV) được xoá ngay khi mọi lõi phụ đã đi; ranh giới 4 KiB của EPT ẩn đã được `hv_ept_test` kiểm (trang kề cận giữ nguyên quyền).
+- Nhánh không có HV: `HvGuest_Init` kiểm bit hypervisor rồi chữ ký `NekkoHV` trước khi dùng `VMCALL`; chưa kiểm được thì `kstate_DebugHook` giữ nil và không gọi gì (smoke không HV, và HV.EXE hỏng đều đã thử).
+- `fxsave` ở đường exit: đủ cho x87/SSE vì mã HV không dùng AVX (lệnh SSE kiểu cũ giữ nguyên nửa trên của YMM). Nếu sau này bật AVX trong HV thì phải đổi sang `xsave`.
+- Test mới (`hv_debug_test.py`, app `hvtest.exe`): COM2 bị giấu (đọc 0xFF; không bật debug thì không giấu), guest đọc vùng HV bị chặn + báo + tiêm #GP + máy sống, #PF Ring 3 có dump đầy đủ, lỗi trong HV ra đúng vector.

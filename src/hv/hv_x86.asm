@@ -8,11 +8,12 @@ global Hv_SpinTry, Hv_Pause
 global HvEntry, Hv_EntryRsp
 extern HvMain
 global Hv_In8, Hv_Out8, Hv_Out16, Hv_Mmio32R, Hv_Mmio32W, Hv_SpinAcquire, Hv_SpinRelease
-global Hv_HostFault, Hv_Invept, Hv_WriteCr2, Hv_WriteCr3, Hv_CoreIdx, Hv_ApLaunch, Hv_TrampPtr, Hv_TrampLen
+global Hv_Ud2, Hv_HostStubBase, Hv_Invept, Hv_WriteCr2, Hv_WriteCr3, Hv_CoreIdx, Hv_ApLaunch, Hv_TrampPtr, Hv_TrampLen
 global Hv_Vmxon, Hv_Vmxoff, Hv_Vmclear, Hv_Vmptrld, Hv_Vmread, Hv_Vmwrite, Hv_Launch, Hv_ExitEntry
 extern Hv_HandleExit
 extern Hv_ResumeFailed
 extern Hv_HostException
+extern Hv_VmFailed
 
 section .text
 
@@ -207,9 +208,15 @@ Hv_Vmptrld:
     add rsp, 8
     mov eax, 1
     ret
-Hv_Vmread:                     ; (rdi field) -> rax
+Hv_Vmread:                     ; (rdi field) -> rax; thất bại = lỗi HV, không trả rác
     vmread rax, rdi
+    jbe .fail
     ret
+.fail:
+    sub rsp, 8
+    xor esi, esi
+    call Hv_VmFailed
+    jmp Hv_Halt
 Hv_Vmwrite:                    ; (rdi field, rsi value) -> 0 ok
     vmwrite rdi, rsi
     jbe .fail
@@ -300,13 +307,48 @@ Hv_ExitEntry:
 ; Hv_Invept(type, desc): xoá TLB EPT (type 2 = toàn cục).
 Hv_Invept:
     invept rdi, [rsi]
+    jbe .fail
     ret
+.fail:
+    sub rsp, 8
+    mov esi, 1
+    call Hv_VmFailed
+    jmp Hv_Halt
 
-; Mọi vector của IDT host trỏ vào đây: lỗi trong chính HV, không thể phục hồi.
-Hv_HostFault:
+; IDT host: mỗi vector một đoạn mã 16 byte (Hv_HostStubs + vec*16) đẩy mã lỗi giả (nếu CPU không đẩy) và số vector, rồi vào
+; Hv_HostCommon. Khung lúc vào Hv_HostException: [vec][err][rip][cs][rflags][rsp][ss]. Lỗi trong chính HV không phục hồi được.
+%macro HOSTSTUB 1
+    align 16
+%if %1 = 8 || %1 = 10 || %1 = 11 || %1 = 12 || %1 = 13 || %1 = 14 || %1 = 17 || %1 = 21 || %1 = 29 || %1 = 30
+    push qword %1
+    jmp Hv_HostCommon
+%else
+    push qword 0
+    push qword %1
+    jmp Hv_HostCommon
+%endif
+%endmacro
+    align 16
+Hv_HostStubs:
+%assign v 0
+%rep 256
+    HOSTSTUB v
+%assign v v+1
+%endrep
+Hv_Ud2:                        ; chỉ để kiểm đường lỗi của chính HV (lệnh COM2 `hostfault`)
+    ud2
+Hv_HostStubBase:
+    lea rax, [rel Hv_HostStubs]
+    ret
+Hv_HostCommon:
     cli
-    mov rdi, [rsp]
-    mov rsi, [rsp+8]
+    mov rdi, [rsp]              ; vector
+    mov rsi, [rsp+8]            ; mã lỗi (hoặc 0)
+    mov rdx, [rsp+16]           ; RIP
+    mov rcx, [rsp+24]           ; CS
+    mov r8,  [rsp+32]           ; RFLAGS
+    mov r9,  [rsp+40]           ; RSP của kẻ gây lỗi
+    and rsp, -16                ; căn 16 trước lời gọi System V (CPU chỉ căn khi vào, nên tự làm)
     call Hv_HostException
     jmp Hv_Halt
 
