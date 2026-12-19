@@ -907,7 +907,10 @@ begin
     stackTop := stackBase + SCHED_STACK_SLOTS;
     s.Threads[id].KernelStackTop := QWord(stackTop);
     if kstate_DebugHook <> nil then
+    begin
       TDebugHookFn(kstate_DebugHook)(3, QWord(@s.Threads[id]), QWord(stackTop) - QWord(SCHED_STACK_PAGES) * 4096 + 1, QWord(stackTop));
+      TDebugHookFn(kstate_DebugHook)(2, 1, QWord(stackTop) - QWord(SCHED_STACK_PAGES) * 4096, QWord(SCHED_STACK_PAGES) * 4096);
+    end;
   end
   else
   begin
@@ -1007,7 +1010,10 @@ begin
     kStackTop := kStackBase + SCHED_STACK_SLOTS;
     s.Threads[id].KernelStackTop := QWord(kStackTop);
     if kstate_DebugHook <> nil then
+    begin
       TDebugHookFn(kstate_DebugHook)(3, QWord(@s.Threads[id]), QWord(kStackTop) - QWord(SCHED_STACK_PAGES) * 4096 + 1, QWord(kStackTop));
+      TDebugHookFn(kstate_DebugHook)(2, 1, QWord(kStackTop) - QWord(SCHED_STACK_PAGES) * 4096, QWord(SCHED_STACK_PAGES) * 4096);
+    end;
   end
   else
   begin

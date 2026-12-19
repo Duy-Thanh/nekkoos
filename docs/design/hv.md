@@ -109,7 +109,7 @@ bắt #PF của user-mode và #GP, in dump (có ngữ cảnh 32 lần chuyển g
 
 Còn thiếu so với spec:
 - Kênh COM2: không có lệnh `watch`/`mode` (watch chỉ qua `opt/nekko_hvwatch` + hypercall).
-- **Hypercall 1, 2 (Annotate, RegisterRegion)**; hypercall 4 (bảng thread) đã gửi nhưng phần dump bảng thread đang rỗng, chưa điều tra.
+- **Hypercall 1, 2 (xong):** `Annotate(ptr,len≤32)` ghi chữ vào vòng vết (lệnh COM2 `notes`; kernel ghi `kernel: memory ready` lúc khởi động); `RegisterRegion(kind,gpa,len)` với kind 1 = ngăn xếp kernel (scheduler khai mỗi lần tạo thread): flight dump và `regs` ghi RIP/RSP nằm trong vùng nào (bắt đúng kiểu lỗi 'RIP nằm trong ngăn xếp'); lệnh `regions`. Vùng có thể cũ nếu ngăn xếp đã được trả. Hypercall 4 (bảng thread) chạy tốt: lệnh COM2 `threads` và flight dump liệt kê thread (đã kiểm trong `hv_debug_test.py`).
 - RISC-V/ARM64 (H5), lõi x2APIC (HV quay về chỉ ảo hoá lõi khởi động).
 
 Lỗi kernel đã lộ nhờ HV: `Vmm_MapPageIn` coi lá 2 MiB/1 GiB là bảng trang (ghi PTE vào RAM thật). Đã sửa.

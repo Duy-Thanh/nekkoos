@@ -218,7 +218,10 @@ begin
   Pmm_Init(PByte(BI_Q(bootInfo, 32)), BI_Q(bootInfo, 40), BI_Q(bootInfo, 48), largestFreeStart);
   MmPlat_SetCoreIdProvider(@Hal_CurrentCoreId);
   if HvGuest_Init then
+  begin
     Say($0000FFFF, '[HV] nekkohv active: kernel runs as a guest'#13#10);
+    HvGuest_Annotate('kernel: memory ready');
+  end;
 
   Hal_InitMemory(maxPhysicalAddr);
 

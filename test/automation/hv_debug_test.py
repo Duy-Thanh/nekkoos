@@ -48,7 +48,7 @@ def stop(p):
 
 res = []
 def check(name, ok, info=''):
-    res.append(ok); print(('  [PASS] ' if ok else '  [FAIL] ') + name + (' - ' + info[:120].replace('\n', ' | ') if not ok else ''))
+    ok = bool(ok); res.append(ok); print(('  [PASS] ' if ok else '  [FAIL] ') + name + (' - ' + info[:120].replace('\n', ' | ') if not ok else ''))
 
 p = start(True)
 try:
@@ -67,6 +67,10 @@ try:
     arena = re.search(r'arena base\s+([0-9A-F]+)', open(st.SERIAL_LOG, 'rb').read().decode('latin1'))
     if arena:
         out = ask(s, 'dump 0x%x 16' % int(arena.group(1), 16)); check('dump of HV memory refused', 'refused' in out, out)
+    out = ask(s, 'threads');    check('thread table registered and listed', re.search(r'slots\s+0*100', out) and re.search(r'^0+\d: ', out, re.M), out)
+    out = ask(s, 'notes', 6)
+    check('kernel annotation (hypercall 1) reaches the trace', re.search(r'note "kernel: "\s+note "memory r"\s+note "eady"', out), out[-300:])
+    out = ask(s, 'regions');    check('kernel stacks registered (hypercall 2)', re.search(r'regions\s*:\s*0*[1-9A-F]', out) and 'kind 0000000000000001' in out, out)
     out = ask(s, 'stop');       check('stop', 'stopped' in out, out)
     time.sleep(1.5)
     n1 = open(st.SERIAL_LOG, 'rb').read().decode('latin1').count('\n'); time.sleep(2)
