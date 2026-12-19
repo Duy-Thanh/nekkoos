@@ -12,11 +12,15 @@
     'm'  then 8 hex digits: map that physical page and read it. For hypervisor memory the read must
          fault (the hypervisor injects #GP and the kernel kills this program), so no
          "hvtest: MEM READ" line may ever appear.
+    'x'  XSETBV from ring 3: the guest must get #GP (the program is killed), the hypervisor must survive.
+    'v'  VMCALL from ring 3 asking hypercall 4 (thread table) with stride 100: the hypervisor must NOT
+         honour it (hypercalls are ring 0 only); the program gets #UD and is killed.
   =========================================================================
 }
 unit hvtest_app;
 
 {$mode objfpc}
+{$asmmode intel}
 {$TYPEINFO OFF}
 {$M-}
 
@@ -43,6 +47,27 @@ begin
     if c = 0 then App_Yield;
   until c <> 0;
   ReadKey := c;
+end;
+
+procedure TryXsetbv;
+begin
+  asm
+    xor ecx, ecx
+    mov eax, 1
+    xor edx, edx
+    db $0F, $01, $D1          { xsetbv }
+  end;
+end;
+
+procedure TryVmcall;
+begin
+  asm
+    mov eax, $4E4B0004        { hypercall 4: thread table (base, stride, count) }
+    mov edi, $1000
+    mov esi, 100
+    mov edx, 1
+    db $0F, $01, $C1          { vmcall }
+  end;
 end;
 
 procedure AppMain; cdecl; public name 'AppMain';
@@ -83,6 +108,8 @@ begin
           else App_Print(W('hvtest: MEM READ nonzero'#10));
         end;
       end;
+    'x': begin App_Print(W('hvtest: XSETBV from ring 3'#10)); TryXsetbv; App_Print(W('hvtest: XSETBV RETURNED'#10)); end;
+    'v': begin App_Print(W('hvtest: VMCALL from ring 3'#10)); TryVmcall; App_Print(W('hvtest: VMCALL RETURNED'#10)); end;
   end;
 end;
 

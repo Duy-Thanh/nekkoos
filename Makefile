@@ -19,10 +19,16 @@ test:
 	python3 test/automation/console_test.py
 	python3 test/automation/hv_debug_test.py
 
+formal:
+	cd formal && PATH="$$HOME/.elan/bin:$$PATH" lake build
+
+host-test:
+	./test/host/run.sh
+
 verify:
 	./verify_pascal_link.sh
 
 clean:
 	./clean.sh
 
-.PHONY: all build run test verify clean
+.PHONY: all build run test host-test formal verify clean

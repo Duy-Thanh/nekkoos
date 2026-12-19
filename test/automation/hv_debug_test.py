@@ -122,6 +122,22 @@ try:
     check('guest read of HV memory is refused and reported', 'guest touched HV memory' in log and 'hvtest: MEM READ' not in log, log[-300:])
     st.type_text('\n'); time.sleep(1)
     check('system alive after the HV-memory fault', st.wait_for(r'root@nekkoOS#', timeout=20, window=600))
+    # đầu vào xấu từ ring 3 không được làm gì HV: XSETBV phải #GP cho guest, VMCALL phải #UD và KHÔNG được thi hành
+    out = ask(s, 'threads'); base_stride = re.search(r'stride\s+([0-9A-F]{16})', out)
+    check('baseline thread table has the real stride', base_stride is not None and int(base_stride.group(1), 16) >= 56, out[-200:])
+    for key, tag, name in (('x', 'XSETBV', 'XSETBV from ring 3'), ('v', 'VMCALL', 'VMCALL from ring 3')):
+        check('hvtest started (' + tag + ')', run_hvtest())
+        off = os.path.getsize(st.SERIAL_LOG); st.type_text(key)
+        for _ in range(30):
+            seg = st.tail_since_bytes(off)
+            if 'App Killed' in seg: break
+            time.sleep(0.5)
+        time.sleep(1); seg = st.tail_since_bytes(off)
+        check(name + ': killed by a fault, never returns', ('hvtest: ' + name) in seg and 'App Killed' in seg and ('hvtest: ' + tag + ' RETURNED') not in seg, seg[-300:])
+        st.type_text('\n'); time.sleep(1)
+        check(name + ': system alive', st.wait_for(r'root@nekkoOS#', timeout=20, window=600))
+    out = ask(s, 'threads'); now_stride = re.search(r'stride\s+([0-9A-F]{16})', out)
+    check('ring-3 VMCALL did not change the thread table', now_stride is not None and base_stride is not None and now_stride.group(1) == base_stride.group(1), out[-200:])
     # đường lỗi của chính HV: ud2 trong host phải ra đúng vector 6, RIP thật, không treo vì lệch stack
     ask(s, 'hostfault', 3)
     time.sleep(1)
