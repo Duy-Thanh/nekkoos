@@ -324,6 +324,7 @@ var
   CoreState: array[0..MAX_CORES - 1] of Cardinal;       { 0 chưa, 1 đang vào VMX, 2 thất bại, 3 đang VMLAUNCH (= thành công nếu không đổi) }
   CoreEntry: array[0..MAX_CORES - 1] of Cardinal;       { điều khiển VM-entry hiện hành của lõi (để đồng bộ bit IA-32e) }
   NCores: Cardinal = 1;
+  CoresUp: Cardinal = 1;         { số lõi THỰC SỰ đang chạy dưới HV (NCores chỉ là số đã lên kế hoạch) }
   HvLock: Cardinal = 0;
   TrampBase: QWord = 0;
   Params: PQWord = nil;
@@ -501,6 +502,7 @@ begin
     PQWord(TrampBase + $F10)^ := CoreStackTop[idx];
     PQWord(TrampBase + $F18)^ := idx;
     PCardinal(TrampBase + $F20)^ := 0;
+    PByte(TrampBase + $F28)^ := ids[i];     { hộp thư này dành cho lõi có APIC ID này: lõi khác (tới muộn) tự dừng }
     CoreState[idx] := 0;
     IcrSend(ids[i], $4500);                 { INIT }
     Delay(30000000);
@@ -511,10 +513,18 @@ begin
     while (CoreState[idx] < 3) and (CoreState[idx] <> 2) and (Hv_Rdtsc - t0 < 400000000) do ;
     Delay(20000000);                        { VMLAUNCH hỏng thì lõi tự đổi sang 2 gần như ngay }
     if CoreState[idx] = 3 then begin Inc(up); Inc(idx); end
-    else begin PutS('HV: AP did not reach VMX, apic id '); PutHex(ids[i]); PutS(#10); end;
+    else
+    begin
+      PutS('HV: AP did not reach VMX, apic id '); PutHex(ids[i]); PutS(#10);
+      { 2 = lõi tự báo hỏng rồi dừng hẳn (không bao giờ chạy lại): dùng lại chỉ số được.
+        Khác 2 = hết giờ chờ: lõi đó có thể vẫn đang tới, nên BỎ HẲN chỉ số này (stack/VMCS/dữ liệu lõi của nó) thay vì giao cho lõi khác. }
+      if CoreState[idx] <> 2 then Inc(idx);
+    end;
   end;
   { các lõi đã đi hết: xoá trampoline và hộp thư (có CR3/stack của HV), để guest không đọc được }
   for i := 0 to 2 * PAGE - 1 do PByte(TrampBase)[i] := 0;
+  { lõi tới quá muộn chạy vào đây: dừng ngay (cli; hlt; jmp $-3) thay vì chạy các số không }
+  PByte(TrampBase)[0] := $FA; PByte(TrampBase)[1] := $F4; PByte(TrampBase)[2] := $EB; PByte(TrampBase)[3] := $FD;
   Hv_WriteCr3(saved);
   WakeAps := up;
 end;
@@ -718,6 +728,7 @@ begin
   if multi then
   begin
     up := WakeAps(@IdList, NIds, BspApic, hostPt);
+    CoresUp := up + 1;
     PutS('HV: application processors under HV = '); PutHex(up); PutS(#10);
   end;
 
@@ -1050,7 +1061,7 @@ begin
     PutS('status | regs | trace [n] | notes | threads | regions | translate <va> | dump <pa> [len] | stop | go | hostfault'#10)
   else if IsCmd('status') then
   begin
-    PutKV('cores        : ', NCores); PutKV('exits        : ', TotalExits);
+    PutKV('cores        : ', NCores); PutKV('cores up     : ', CoresUp); PutKV('exits        : ', TotalExits);
     PutKV('trace events : ', Trace_Count); PutKV('stopped      : ', Ord(Stopped));
     PutKV('flight dumps : ', FlightDumps); PutKV('last reason  : ', LastReason);
   end

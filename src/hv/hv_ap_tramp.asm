@@ -1,5 +1,7 @@
 ; hv_ap_tramp.asm - trampoline khởi động lõi phụ cho HV (real mode -> long mode), nạp ở 0x6000 (trang 6).
-; Hộp thư ở 0x6F00: [0]=CR3 host (32 bit thấp dùng trước), [8]=địa chỉ hàm 64-bit, [0x10]=stack, [0x18]=chỉ số lõi, [0x20]=ack.
+; Hộp thư ở 0x6F00: [0]=CR3 host (32 bit thấp dùng trước), [8]=địa chỉ hàm 64-bit, [0x10]=stack, [0x18]=chỉ số lõi, [0x20]=ack,
+; [0x28]=APIC ID của lõi mà hộp thư này dành cho. Lõi tới muộn (sau khi BSP đã bỏ cuộc và ghi hộp thư cho lõi khác) tự dừng nếu APIC ID
+; không khớp, nên không bao giờ dùng nhầm stack/VMCS/chỉ số của lõi khác.
 bits 16
 org 0x6000
     cli
@@ -9,11 +11,20 @@ org 0x6000
     mov es, ax
     mov ss, ax
     mov sp, 0x6000
+    mov eax, 1
+    cpuid
+    shr ebx, 24                 ; APIC ID ban đầu của lõi này
+    cmp bl, byte [0x6F28]
+    jne .dead16                 ; hộp thư không dành cho tôi (tới muộn): dừng
     lgdt [gdt_desc]
     mov eax, cr0
     or al, 1
     mov cr0, eax
     jmp 0x08:pm
+.dead16:
+    cli
+    hlt
+    jmp .dead16
 bits 32
 pm:
     mov ax, 0x10
