@@ -22,13 +22,6 @@ unit syscall_core;
 
 interface
 
-{ Does the running thread own this user address? }
-function IsValidUserPtr(ptr: QWord): Boolean;
-{ May the running thread read (or write) all of [ptr, ptr+len)? }
-function IsUserRange(ptr, len: QWord; write: Boolean): Boolean;
-{ Is ptr a NUL-terminated UTF-16 string, readable to its end and shorter than
-  maxChars? }
-function IsUserString(ptr: QWord; maxChars: Integer): Boolean;
 { Syscall 12: map `numPages` (arg 2) of physical memory starting at arg 1 into
   the caller, for driver daemons (MMIO, firmware tables). Root only; anyone
   else is marked phantom-dead. Returns via ctx the user address of arg 1, or 0.
@@ -64,7 +57,7 @@ procedure Disp_ConsoleAttach(callerId: Integer; ctx: PQWord);
 
 implementation
 
-uses console, kstring, libc, pmm, scheduler, kstate, syscall_security, terminal, arch_hal;
+uses console, kstring, libc, pmm, scheduler, kstate, syscall_security, terminal, arch_hal, uvm;
 
 const
   PAGE = HAL_PAGE_SIZE;
@@ -74,43 +67,6 @@ begin
   PhysLimit := Pmm_GetTotalPages * PAGE;
 end;
 
-function IsValidUserPtr(ptr: QWord): Boolean;
-var
-  tid: Integer;
-begin
-  IsValidUserPtr := False;
-  tid := Sched_GetCurrentThreadId;
-  if (tid < 0) or (tid >= Sched_GetThreadCount) then Exit;
-  IsValidUserPtr := Hal_IsUserPageMapped(Sched_GetThreadAddrSpaceRaw(tid), ptr);
-end;
-
-function IsUserRange(ptr, len: QWord; write: Boolean): Boolean;
-var
-  tid: Integer;
-begin
-  IsUserRange := False;
-  tid := Sched_GetCurrentThreadId;
-  if (tid < 0) or (tid >= Sched_GetThreadCount) then Exit;
-  IsUserRange := Hal_IsUserRangeOk(Sched_GetThreadAddrSpaceRaw(tid), ptr, len, write);
-end;
-
-function IsUserString(ptr: QWord; maxChars: Integer): Boolean;
-var
-  i: Integer;
-  at: QWord;
-begin
-  IsUserString := False;
-  if (ptr and 1) <> 0 then Exit;
-  for i := 0 to maxChars - 1 do
-  begin
-    at := ptr + QWord(i) * 2;
-    if (i = 0) or ((at and (PAGE - 1)) = 0) then
-      if not IsUserRange(at, 2, False) then Exit;
-    if PWord(at)^ = 0 then Exit(True);
-  end;
-end;
-
-{ True when `threadId` may draw/clear: the foreground task, or nobody is. }
 function MayUseScreen(threadId: Integer): Boolean;
 var
   fg: Integer;
@@ -153,10 +109,13 @@ begin
     Exit;
   end;
 
-  for p := 0 to numPages - 1 do
-    Hal_MapPageIn(alignedPhys + p * PAGE, virtAddr + p * PAGE, HAL_MAP_USER_DEVICE, space);
-  { Guard page after the window. }
-  Hal_MapPageIn(0, virtAddr + numPages * PAGE, HAL_MAP_USER_GUARD, space);
+  { The page after the window stays unmapped: that is the guard. }
+  if not Uvm_MapDevice(space, virtAddr, alignedPhys, numPages) then
+  begin
+    Sched_ReleaseSchedLockSafe(irq);
+    Ctx_SetRet(ctx, 0);
+    Exit;
+  end;
 
   Sched_SetThreadHeapBase(threadId, Sched_GetThreadHeapBase(threadId) + numPages * PAGE + PAGE);
   Sched_ReleaseSchedLockSafe(irq);
@@ -199,9 +158,12 @@ begin
     Exit;
   end;
   virtAddr := Sched_GetThreadHeapBase(threadId);
-  for p := 0 to numPages - 1 do
-    Hal_MapPageIn(phys + p * PAGE, virtAddr + p * PAGE, HAL_MAP_USER_RW, space);
-  Hal_MapPageIn(0, virtAddr + numPages * PAGE, HAL_MAP_USER_GUARD, space);
+  if not Uvm_MapDma(space, virtAddr, phys, numPages) then
+  begin
+    Sched_ReleaseSchedLockSafe(irq);
+    for p := 0 to numPages - 1 do Pmm_FreePage(Pointer(phys + p * PAGE));
+    Exit;
+  end;
   Sched_SetThreadHeapBase(threadId, virtAddr + numPages * PAGE + PAGE);
   Sched_SetThreadPhysPages(threadId, Sched_GetThreadPhysPages(threadId) + Cardinal(numPages));
   Sched_SetThreadVirtPages(threadId, Sched_GetThreadVirtPages(threadId) + Cardinal(numPages) + 1);
@@ -237,16 +199,7 @@ begin
     Sched_ReleaseSchedLockSafe(irq);
     Exit;
   end;
-  freed := 0;
-  for i := 0 to pages - 1 do
-  begin
-    phys := Hal_UnmapPage(space, va + i * PAGE);
-    if phys <> 0 then
-    begin
-      Pmm_FreePage(Pointer(phys));
-      Inc(freed);
-    end;
-  end;
+  freed := Uvm_Free(space, va, pages);
   if freed > 0 then
   begin
     if Sched_GetThreadPhysPages(threadId) >= freed then
@@ -264,33 +217,30 @@ end;
 function Disp_Print(threadId: Integer; str: PWord): QWord;
 const
   MAX_PRINT = 8192;
-  CHECK_INTERVAL = 256;
+  CHUNK = 128;
 var
   irq: Boolean;
-  left, sinceCheck: Integer;
+  buf: array[0..CHUNK - 1] of Word;
+  at, space, got: QWord;
+  left, i, want: Integer;
+  nul: Boolean;
 begin
-  { Re-validate the user pointer as it advances: the string can be unmapped by
-    another thread of the same process mid-print (TOCTOU, CVE-2026-003). }
+  { The string is copied out of user memory a piece at a time (never past a page
+    boundary), so no user pointer is dereferenced and an unmapping mid-print
+    just ends the print (CVE-2026-003). }
+  space := Sched_GetThreadAddrSpaceRaw(threadId);
+  at := QWord(str);
   irq := Con_ScreenLockAcquire;
   left := MAX_PRINT;
-  sinceCheck := 0;
-
   while left > 0 do
   begin
-    { Entering a new page: check it before reading from it. }
-    if ((QWord(str) and (PAGE - 1)) = 0) and (not IsValidUserPtr(QWord(str))) then Break;
-    if str^ = 0 then Break;
-    if sinceCheck >= CHECK_INTERVAL then
-    begin
-      if not IsValidUserPtr(QWord(str)) then Break;
-      sinceCheck := 0;
-    end;
-    Terminal_DrawChar_Pas(str^);
-    Inc(str);
-    Dec(left);
-    Inc(sinceCheck);
+    want := left; if want > CHUNK then want := CHUNK;
+    if not Uvm_CopyWChunk(space, @buf[0], at, want, got, nul) then Break;
+    for i := 0 to Integer(got) - 1 do Terminal_DrawChar_Pas(buf[i]);
+    at := at + got * 2;
+    left := left - Integer(got);
+    if nul then Break;
   end;
-
   Con_ScreenLockRelease(irq);
   Disp_Print := 1;
 end;
@@ -333,7 +283,7 @@ end;
   window, so the next access from a now-untrusted thread faults. }
 procedure ArmTrapPage(threadId: Integer);
 var
-  pml4: QWord;
+  pml4, trapFrame: QWord;
 begin
   if kstate_MpuTrapPage_Phys = 0 then kstate_MpuTrapPage_Phys := QWord(Pmm_AllocatePage);
   if Sched_GetThreadSharedMemVirt(threadId) <> 0 then
@@ -344,10 +294,11 @@ begin
       { The trap page replaces the thread's private shared-memory page; hand
         the old frame back instead of leaking it (and forget it: the thread
         record must not name a frame that is no longer the thread's). }
-      Pmm_FreePage(Pointer(Hal_UnmapPage(pml4, Sched_GetThreadSharedMemVirt(threadId))));
+      Uvm_Free(pml4, Sched_GetThreadSharedMemVirt(threadId), 1);
       Sched_SetThreadSharedMemPhys(threadId, 0);
-      Hal_MapPageIn(kstate_MpuTrapPage_Phys, Sched_GetThreadSharedMemVirt(threadId),
-        HAL_MAP_USER_RO, pml4);
+      trapFrame := kstate_MpuTrapPage_Phys;
+      if not Uvm_MapFrames(pml4, Sched_GetThreadSharedMemVirt(threadId), @trapFrame, 1, False) then
+        Pmm_FreePage(Pointer(kstate_MpuTrapPage_Phys));      { the reference taken above }
     end;
   end;
 end;
@@ -388,6 +339,8 @@ function Disp_GlobalSharedMemory(threadId: Integer): QWord;
 var
   irq: Boolean;
   globalPhys, allocPhys, allocPage, threadPml4, currentPml4, cand, p, virt: QWord;
+  frames: array[0..4] of QWord;
+  nf: QWord;
 begin
   Disp_GlobalSharedMemory := 0;
   irq := Sched_AcquireSchedLockSafe;
@@ -423,7 +376,8 @@ begin
     if threadPml4 <> currentPml4 then begin Sched_ReleaseSchedLockSafe(irq); Exit; end;
 
     { Page 0 is private to the thread; pages 1-4 are the shared window. }
-    Hal_MapPageIn(allocPage, virt, HAL_MAP_USER_RW, currentPml4);
+    frames[0] := allocPage;
+    nf := 1;
     for p := 1 to 4 do
     begin
       cand := globalPhys + p * PAGE;
@@ -431,7 +385,16 @@ begin
       { The kernel keeps the allocation's own reference, so these pages
         outlive every process that maps them. }
       if not Pmm_RefPage(Pointer(cand)) then Break;
-      Hal_MapPageIn(cand, virt + p * PAGE, HAL_MAP_USER_RW, currentPml4);
+      frames[nf] := cand; Inc(nf);
+    end;
+    if not Uvm_MapFrames(currentPml4, virt, @frames, nf, True) then
+    begin
+      for p := 1 to nf - 1 do Pmm_FreePage(Pointer(frames[p]));
+      Pmm_FreePage(Pointer(allocPage));
+      Sched_SetThreadSharedMemPhys(threadId, 0);
+      Sched_SetThreadSharedMemVirt(threadId, 0);
+      Sched_ReleaseSchedLockSafe(irq);
+      Exit;
     end;
 
     Sched_SetThreadHeapBase(threadId, Sched_GetThreadHeapBase(threadId) + PAGE * 5);
@@ -444,7 +407,7 @@ end;
 function Disp_AllocateHeap(threadId: Integer; numPages: QWord; isKing: Boolean): QWord;
 var
   irq: Boolean;
-  physAddr, virtAddr, threadPml4, currentPml4, p: QWord;
+  virtAddr, threadPml4, currentPml4: QWord;
 begin
   Disp_AllocateHeap := 0;
   if numPages = 0 then
@@ -461,9 +424,6 @@ begin
 
   irq := Sched_AcquireSchedLockSafe;
 
-  physAddr := QWord(Pmm_AllocateContiguousPages(numPages));
-  if physAddr = 0 then begin Sched_ReleaseSchedLockSafe(irq); Exit; end;
-
   virtAddr := Sched_GetThreadHeapBase(threadId);
 
   threadPml4 := Sched_GetThreadAddrSpaceRaw(threadId);
@@ -474,9 +434,12 @@ begin
     Exit;
   end;
 
-  for p := 0 to numPages - 1 do
-    Hal_MapPageIn(physAddr + p * PAGE, virtAddr + p * PAGE, HAL_MAP_USER_RW, currentPml4);
-  Hal_MapPageIn(0, virtAddr + numPages * PAGE, HAL_MAP_USER_GUARD, currentPml4);
+  { The page after the block stays unmapped: that is the guard. }
+  if not Uvm_AllocAnon(currentPml4, virtAddr, numPages) then
+  begin
+    Sched_ReleaseSchedLockSafe(irq);
+    Exit;
+  end;
 
   Sched_SetThreadPhysPages(threadId, Sched_GetThreadPhysPages(threadId) + Cardinal(numPages));
   Sched_SetThreadVirtPages(threadId, Sched_GetThreadVirtPages(threadId) + Cardinal(numPages) + 1);
@@ -490,7 +453,7 @@ function Disp_SharedMemoryPipeline(callerId, targetPid: Integer; numPages: QWord
   outTargetVAddr: PQWord): QWord;
 var
   irq: Boolean;
-  myVAddr, targetVAddr, targetPml4, myPml4, physAddr, currentPml4, p: QWord;
+  myVAddr, targetVAddr, targetPml4, myPml4, currentPml4: QWord;
 begin
   Disp_SharedMemoryPipeline := 0;
   if (targetPid < 0) or (targetPid >= Sched_GetThreadCount) then Exit;
@@ -518,26 +481,18 @@ begin
     Exit;
   end;
 
-  physAddr := QWord(Pmm_AllocateContiguousPages(numPages));
-  if physAddr = 0 then begin Sched_ReleaseSchedLockSafe(irq); Exit; end;
-
   currentPml4 := Hal_CurrentAddressSpace;
   if myPml4 <> currentPml4 then begin Sched_ReleaseSchedLockSafe(irq); Exit; end;
 
-  for p := 0 to numPages - 1 do
+  { Fresh frames mapped into both spaces, each mapping holding its own reference:
+    whoever dies first drops only its share, the other keeps a valid mapping.
+    Mapping into a space that is not the loaded one is fine; it had no mapping
+    here before, so there is no stale translation to flush. }
+  if not Uvm_AllocShared(myPml4, myVAddr, numPages, targetPml4, targetVAddr) then
   begin
-    Hal_MapPageIn(physAddr + p * PAGE, myVAddr + p * PAGE, HAL_MAP_USER_RW, currentPml4);
-    { The target gets the same frames, each with its own reference: whoever
-      dies first drops only its share, the other keeps a valid mapping.
-      Mapping into a space that is not the loaded one is fine; it had no
-      mapping here before, so there is no stale translation to flush. (Until
-      the fix this happened only when the target's space was the loaded one,
-      i.e. practically never, and dsrv.exe page-faulted reading explorer's
-      desktop.) }
-    if Pmm_RefPage(Pointer(physAddr + p * PAGE)) then
-      Hal_MapPageIn(physAddr + p * PAGE, targetVAddr + p * PAGE, HAL_MAP_USER_RW, targetPml4);
+    Sched_ReleaseSchedLockSafe(irq);
+    Exit;
   end;
-
   Sched_SetThreadPhysPages(callerId, Sched_GetThreadPhysPages(callerId) + Cardinal(numPages));
   Sched_SetThreadVirtPages(callerId, Sched_GetThreadVirtPages(callerId) + Cardinal(numPages));
   Sched_SetThreadHeapBase(callerId, Sched_GetThreadHeapBase(callerId) + numPages * PAGE);
@@ -568,7 +523,8 @@ var
 procedure Disp_ConsoleAttach(callerId: Integer; ctx: PQWord);
 var
   irq: Boolean;
-  va, space, p, cx, cy: QWord;
+  va, space, p, q, cx, cy: QWord;
+  ringFrames: array[0..CON_RING_PAGES - 1] of QWord;
   cxc, cyc: Cardinal;
 begin
   Ctx_SetRet(ctx, 0);
@@ -595,8 +551,22 @@ begin
   { The kernel keeps its own reference; the server's mapping adds one per page,
     so the ring outlives a server that dies. }
   for p := 0 to CON_RING_PAGES - 1 do
-    if Pmm_RefPage(Pointer(gConRing + p * PAGE)) then
-      Hal_MapPageIn(gConRing + p * PAGE, va + p * PAGE, HAL_MAP_USER_RW, space);
+  begin
+    ringFrames[p] := gConRing + p * PAGE;
+    if not Pmm_RefPage(Pointer(ringFrames[p])) then
+    begin
+      q := p;
+      while q > 0 do begin Dec(q); Pmm_FreePage(Pointer(ringFrames[q])); end;
+      Sched_ReleaseSchedLockSafe(irq);
+      Exit;
+    end;
+  end;
+  if not Uvm_MapFrames(space, va, @ringFrames, CON_RING_PAGES, True) then
+  begin
+    for p := 0 to CON_RING_PAGES - 1 do Pmm_FreePage(Pointer(ringFrames[p]));
+    Sched_ReleaseSchedLockSafe(irq);
+    Exit;
+  end;
   Sched_SetThreadVirtPages(callerId, Sched_GetThreadVirtPages(callerId) + CON_RING_PAGES);
   Sched_SetThreadHeapBase(callerId, va + CON_RING_PAGES * PAGE + PAGE);
   Sched_ReleaseSchedLockSafe(irq);

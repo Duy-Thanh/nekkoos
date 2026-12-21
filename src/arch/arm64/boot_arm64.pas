@@ -23,7 +23,7 @@ procedure Arm64Main; cdecl;
 
 implementation
 
-uses arch_interface, arch_hal, pmm, fdt, scheduler, heap, kernel_core, ipc_kernel, elf_loader, program_loader, ata_kernel, fat16_kernel, kstring, caps;
+uses arch_interface, arch_hal, pmm, fdt, scheduler, kheap, kernel_core, ipc_kernel, elf_loader, program_loader, ata_kernel, fat16_kernel, kstring, caps;
 
 var
   UserHelloStart: Byte; external name 'user_hello_start';
@@ -133,7 +133,7 @@ begin
   Spin(Ord('B'));
 end;
 
-{ Services check: allocate and free from the kernel heap, and pass one IPC
+{ Services check: allocate and free from the kernel kheap, and pass one IPC
   message through the generic mailbox code. }
 procedure CheckServices;
 var
@@ -142,16 +142,16 @@ var
   pay: QWord;
   ok: Boolean;
 begin
-  a := Heap_Alloc(100);
-  b := Heap_Alloc(5000);
+  a := Kheap_Alloc(100, 1, False);
+  b := Kheap_Alloc(5000, 1, False);
   ok := (a <> nil) and (b <> nil) and (a <> b);
   if ok then
   begin
     a[0] := $5A; a[99] := $A5; b[0] := $11; b[4999] := $22;
     ok := (a[0] = $5A) and (a[99] = $A5) and (b[0] = $11) and (b[4999] = $22);
   end;
-  Heap_Free(a);
-  Heap_Free(b);
+  Kheap_Release(a);
+  Kheap_Release(b);
   if ok then Puts('arm64: heap alloc/free OK'#10) else Puts('arm64: heap FAILED'#10);
 
   t := 0; snd := 0; pay := 0;
@@ -223,7 +223,7 @@ begin
     for i := 0 to size - 1 do
       if data[i] >= 32 then Arch_WriteMmio32(QWord($09000000), data[i]);
     Puts(#10);
-    Heap_Free(data);
+    Kheap_Release(data);
   end
   else
     Puts('arm64: reading HELLO.TXT FAILED'#10);
@@ -235,7 +235,7 @@ begin
     if ElfLoader_Spawn(data, size, True, False, True, CAPS_ALL,
        W('DISKAPP'), 5) < 0 then
       Puts('arm64: DISKAPP.ELF rejected by the loader'#10);
-    Heap_Free(data);
+    Kheap_Release(data);
   end
   else
     Puts('arm64: reading DISKAPP.ELF FAILED'#10);
@@ -255,7 +255,7 @@ begin
       start := Hal_Ticks;
       while Hal_Ticks - start < Hal_MsToTicks(1500) do IpcK_WaitForMessage(Cardinal(Sched_GetCurrentThreadId));
     end;
-    Heap_Free(data);
+    Kheap_Release(data);
     if Pmm_GetFreePages = before then Puts('arm64: memtest left no frames behind'#10)
     else begin Puts('arm64: memtest LEAKED frames: '); PutDec(before - Pmm_GetFreePages); Puts(#10); end;
   end
@@ -274,7 +274,7 @@ begin
     if ok then Puts('arm64: BIG.BIN 64 KiB read OK in ') else Puts('arm64: BIG.BIN content WRONG, ');
     PutDec(t0 * 1000 div Hal_TickFrequency);
     Puts(' ms'#10);
-    Heap_Free(data);
+    Kheap_Release(data);
   end
   else
     Puts('arm64: reading BIG.BIN FAILED'#10);
@@ -350,7 +350,6 @@ begin
   PutDec(Pmm_GetFreePages);
   Puts(' free pages'#10);
   Hal_InitMemory(ramEnd);
-  Heap_Init;
   Puts('arm64: MMU on, kernel address space at ');
   PutDec(Hal_KernelAddressSpace);
   Puts(#10);

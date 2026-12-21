@@ -10,7 +10,7 @@ Mục tiêu theo thứ tự ưu tiên:
 2. **Cứng cáp**: bất biến viết thành mã và kiểm được; lỗi bắt tại nơi gây ra; hết tài nguyên là lỗi báo được, không phải chết kernel.
 3. **Đa kiến trúc ngay từ thiết kế**: x86_64, ARM64, RISC-V dùng chung lõi; mỗi thành phần có hợp đồng với `arch/` định nghĩa trước khi viết.
 
-Trạng thái: bản nháp, chưa làm gì.
+Trạng thái: bản nháp. R1 xong; đặc tả R2 ở [design/mm_space.md](design/mm_space.md) (chờ chốt câu hỏi §11).
 
 ---
 

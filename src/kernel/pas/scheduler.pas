@@ -207,7 +207,7 @@ implementation
 
 uses
   libc, kstring, prng, kstate, pmm, arch_hal, ipc, terminal,
-  scheduler_dispatch, caps;
+  scheduler_dispatch, caps, uvm;
 
 type TDebugHookFn = procedure(op, a, b, c: QWord); cdecl;
 
@@ -1025,15 +1025,10 @@ begin
 
   { Map the ring-3 stack without the lock held, then take it again. }
   Sched_ReleaseSchedLockSafe(irq);
-  for i := 0 to 3 do
+  if not Uvm_AllocStack(appPml4, stackVirtBase, 4) then
   begin
-    physPage := QWord(Pmm_AllocatePage);
-    if physPage = 0 then
-    begin
-      TermFatal('[!] FATAL: Failed to allocate stack page in CreateUserTask!'#13#10);
-      Exit;
-    end;
-    Hal_MapPageIn(physPage, stackVirtBase + QWord(i * 4096), HAL_MAP_USER_RW, appPml4);
+    TermFatal('[!] FATAL: Failed to allocate stack page in CreateUserTask!'#13#10);
+    Exit;
   end;
   irq := Sched_AcquireSchedLockSafe;
 

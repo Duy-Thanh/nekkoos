@@ -31,7 +31,7 @@ function ElfLoader_Spawn(image: PByte; size: QWord; runInBackground, isJailed,
 
 implementation
 
-uses arch_hal, pmm, scheduler, libc;
+uses arch_hal, pmm, scheduler, libc{$IFDEF CPUX86_64}, mm_space{$ENDIF};
 
 const
   PAGE = 4096;
@@ -72,6 +72,10 @@ var
   perms: QWord;
   pagesUsed: Cardinal;
   lo, hi: QWord;
+{$IFDEF CPUX86_64}
+  sp: Pointer;
+  kind: Byte;
+{$ENDIF}
 
   { Return everything allocated so far. }
   procedure Abort;
@@ -96,7 +100,13 @@ begin
   if (phentsize < 56) or (phnum = 0) or (phnum > MAX_SEGMENTS) then Exit;
   if (phoff > size) or (phnum * phentsize > size - phoff) then Exit;
 
+{$IFDEF CPUX86_64}
+  { x86_64: không gian do mm_space quản (quyền theo loại vùng, W^X); thread vẫn giữ gốc bảng trang làm tay cầm. }
+  if Space_Create(0, QWord(1) shl 22, sp) <> SP_OK then Exit;
+  space := Space_Root(sp);
+{$ELSE}
   space := Hal_CreateUserAddressSpace;
+{$ENDIF}
   if space = 0 then Exit;
 
   lo := High(QWord);
@@ -123,6 +133,19 @@ begin
     total := (pageEnd - pageVa) div PAGE;
     if pagesUsed + total > MAX_PAGES then begin Abort; Exit; end;
 
+{$IFDEF CPUX86_64}
+    { p_flags: 1 = execute, 2 = write. Đoạn vừa ghi vừa chạy bị từ chối (W^X). }
+    if (Rd32(ph + 4) and 1) <> 0 then
+    begin
+      if (Rd32(ph + 4) and 2) <> 0 then begin Abort; Exit; end;
+      kind := VMA_CODE;
+    end
+    else if (Rd32(ph + 4) and 2) <> 0 then kind := VMA_DATA
+    else kind := VMA_RODATA;
+    if Space_MapImage(sp, pageVa, total, kind, vaddr - pageVa, image + off, filesz) <> SP_OK then
+    begin Abort; Exit; end;
+    Inc(pagesUsed, Cardinal(total));
+{$ELSE}
     { p_flags: 1 = execute, 2 = write. }
     perms := HAL_MAP_USER_RO;
     if (Rd32(ph + 4) and 2) <> 0 then perms := HAL_MAP_USER_RW;
@@ -152,6 +175,7 @@ begin
       end;
       Inc(va, PAGE);
     end;
+{$ENDIF}
     if pageVa < lo then lo := pageVa;
     if pageEnd > hi then hi := pageEnd;
   end;
@@ -161,6 +185,9 @@ begin
   mapped := Sched_CreateUserTask(entry, space, not runInBackground, isJailed, forceRoot,
     grant, name, pagesUsed, priority);
   if mapped < 0 then begin Abort; Exit; end;
+{$IFDEF CPUX86_64}
+  Space_DebugCheck(sp, 'spawn');
+{$ENDIF}
   ElfLoader_Spawn := mapped;
 end;
 

@@ -40,7 +40,7 @@ function Bundle_Load(name: PWord; outSize: PCardinal): PByte;
 
 implementation
 
-uses heap, libc, kerncrypto;
+uses kheap, libc, kerncrypto;
 
 var
   { Overwritten in Kernel.exe by scripts/make_bundle.py: must stay exactly
@@ -110,7 +110,7 @@ begin
     off := PCardinal(e + 16)^;
     sz := PCardinal(e + 20)^;
     if (QWord(off) + sz > BundleSize) or (sz = 0) then Exit;
-    copy := PByte(Heap_Alloc(sz));
+    copy := PByte(Kheap_Alloc(sz, 1, False));
     if copy = nil then Exit;
     MemCopy(copy, BundleBase + off, sz);
     if outSize <> nil then outSize^ := sz;

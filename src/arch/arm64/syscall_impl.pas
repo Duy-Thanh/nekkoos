@@ -28,7 +28,7 @@ function Disp_KeyboardRead(threadId: Integer; isKing: Boolean; ctx: PQWord;
 { The functions below return a status code, NOT an RSP. }
 function Disp_HardwareReport(hwType: Cardinal; payload: QWord; isKing: Boolean): QWord;
 function Disp_MapFramebuffer(threadId: Integer; isKing: Boolean; ctx: PQWord): QWord;
-function Disp_FramebufferDims(ptrWidth, ptrHeight, ptrScanLine: PQWord): QWord;
+function Disp_FramebufferDims(space, ptrWidth, ptrHeight, ptrScanLine: QWord): QWord;
 function Disp_RedirectFramebuffer(newFb: QWord; w, h, sl: Cardinal; isKing: Boolean): QWord;
 procedure Disp_GrantPortAccess(port: Word; threadId: Integer; isKing: Boolean);
 
@@ -106,7 +106,7 @@ begin
   Disp_MapFramebuffer := 0;
 end;
 
-function Disp_FramebufferDims(ptrWidth, ptrHeight, ptrScanLine: PQWord): QWord;
+function Disp_FramebufferDims(space, ptrWidth, ptrHeight, ptrScanLine: QWord): QWord;
 begin
   Disp_FramebufferDims := 0;
 end;

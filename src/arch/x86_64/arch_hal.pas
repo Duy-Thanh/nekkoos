@@ -225,7 +225,7 @@ procedure Hal_ClearIoPorts(thread: Integer);
 
 implementation
 
-uses arch_interface, apic, gdt, idt, vmm,  pic, pit, pci, ioapic, smp,
+uses arch_interface, apic, gdt, idt, vmm, mm_space,  pic, pit, pci, ioapic, smp,
   platform_bootstrap, hardware_checks, pmm, libc, rtc, syscall_security;
 
 const
@@ -430,7 +430,15 @@ begin
 end;
 
 procedure Hal_DestroyAddressSpace(space: QWord);
+var sp: Pointer;
 begin
+  { Gốc do mm_space tạo: bỏ phần quản lý trước; bảng trang và khung lá vẫn do đường cũ giải phóng (xem Space_Release). }
+  sp := Space_FromRoot(space);
+  if sp <> nil then
+  begin
+    Space_DebugCheck(sp, 'destroy');
+    Space_Release(sp);
+  end;
   Vmm_DestroyUserSpace(space);
 end;
 

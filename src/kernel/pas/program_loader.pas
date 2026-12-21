@@ -30,7 +30,7 @@ function Program_LoadAndRun(raw: PByte; size: Cardinal; runInBackground, isJaile
 
 implementation
 
-uses arch_hal, elf_loader, heap, console, kstring;
+uses arch_hal, elf_loader, kheap, console, kstring;
 
 function Program_IsRunnable(raw: PByte; size: Cardinal): Boolean;
 begin
@@ -51,7 +51,7 @@ begin
       forceRoot, grant, name, priority);
     if Program_LoadAndRun >= 0 then Con_Print(W('[+] Process Started!'#13#10));
   end;
-  Heap_Free(raw);
+  Kheap_Release(raw);
 end;
 
 end.

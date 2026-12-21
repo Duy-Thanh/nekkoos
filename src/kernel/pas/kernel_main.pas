@@ -11,7 +11,7 @@
   KernelMain. Phases, in the order that matters:
 
     1  console and serial, so there is somewhere to complain
-    2  memory: PMM bitmap from the UEFI map, paging, heap, shadow buffer
+    2  memory: PMM bitmap from the UEFI map, paging, kheap, shadow buffer
     3  interrupts: GDT/TSS, IDT, remap the legacy PIC, purge PCI bus-master DMA
     4  scheduler core: PIT, IPC, PRNG, strands, scheduler; interrupts on
     5  platform authenticity gate
@@ -34,8 +34,8 @@ interface
 
 implementation
 
-uses arch_interface, arch_hal, mm_platform, hv_guest, io, kstring, libc, pmm, memmap_scan, heap,
-  ipc_kernel, prng, strandscheduler, scheduler, input_drv, program_loader, console, terminal, kstate, kernel_core, caps, boot_bundle;
+uses arch_interface, arch_hal, mm_platform, hv_guest, io, kstring, libc, pmm, memmap_scan, kheap,
+  mm_space, ipc_kernel, prng, strandscheduler, scheduler, input_drv, program_loader, console, terminal, kstate, kernel_core, caps, boot_bundle;
 
 const
   { How long a daemon may take to report ready before it is treated as stuck. }
@@ -226,9 +226,9 @@ begin
   Hal_InitMemory(maxPhysicalAddr);
 
   Say($00FF00FF, '[*] Enforcing 8GB Strict Identity Paging against UEFI fragmentation...'#13#10);
-
-  Heap_Init;
   Con_EnableShadowBuffer;
+  if Space_SelfTest = 0 then Say($0000FF00, '[+] mm_space selftest OK'#13#10)
+  else Say($00FF0000, '[!] mm_space selftest FAILED'#13#10);
 
   { ── Phase 3: interrupts ── }
   Hal_InitInterrupts;

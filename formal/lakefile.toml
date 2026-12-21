@@ -1,0 +1,5 @@
+name = "nekko_formal"
+defaultTargets = ["NekkoFormal"]
+
+[[lean_lib]]
+name = "NekkoFormal"

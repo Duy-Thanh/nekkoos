@@ -38,7 +38,7 @@ procedure Proc_Logout(id: Integer; ctx: PQWord);
 
 implementation
 
-uses libc, arch_interface, console, kstring, heap, pmm, scheduler, syscall_security,
+uses libc, arch_interface, console, kstring, kheap, pmm, scheduler, uvm, syscall_security,
   syscall_impl, syscall_core, arch_hal, kstate, boot_bundle, program_loader, power, pci, terminal, caps;
 
 const
@@ -67,20 +67,24 @@ var
 begin
   Ctx_SetRet(ctx, 0);
   if (image = 0) or (imageLen = 0) or (imageLen > MAX_IMAGE_BYTES) or
-     (not IsUserRange(image, imageLen, False)) then Exit;
+     (not Uvm_UserRangeOk(Sched_GetThreadAddrSpaceRaw(id), image, imageLen, False)) then Exit;
 
-  rawData := Heap_Alloc(imageLen);
+  rawData := Kheap_Alloc(imageLen, 1, False);
   if rawData = nil then
   begin
     SayRed('[!] Kernel: Execute failed! Out of memory.'#13#10);
     Exit;
   end;
-  for i := 0 to imageLen - 1 do rawData[i] := PByte(image)[i];
+  if not Uvm_CopyIn(Sched_GetThreadAddrSpaceRaw(id), rawData, image, imageLen) then
+  begin
+    Kheap_Release(rawData);
+    Exit;
+  end;
 
   if not Program_IsRunnable(rawData, imageLen) then
   begin
     SayRed('[!] Kernel FATAL: Not a program for this machine!'#13#10);
-    Heap_Free(rawData);
+    Kheap_Release(rawData);
     Exit;
   end;
 
@@ -120,7 +124,7 @@ begin
   else
   begin
     SayRed('[!] FATAL: Cannot find SYSLOGON.EXE! System Halt!'#13#10);
-    if rawData <> nil then Heap_Free(rawData);
+    if rawData <> nil then Kheap_Release(rawData);
     while True do Arch_Halt;
   end;
 
@@ -164,14 +168,10 @@ begin
   imageLen := Ctx_GetArg(ctx, 3);
   flags := Ctx_GetArg(ctx, 4);
   Ctx_SetRet(ctx, 0);
-  if (namePtr = 0) or (not IsUserString(namePtr, 255)) then Exit;
+  if (namePtr = 0) or
+     (not Uvm_CopyWString(Sched_GetThreadAddrSpaceRaw(id), @name[0], namePtr, 255)) then Exit;
   i := 0;
-  while (i < 255) and (PWord(namePtr)[i] <> 0) do
-  begin
-    name[i] := PWord(namePtr)[i];
-    Inc(i);
-  end;
-  name[i] := 0;
+  while name[i] <> 0 do Inc(i);
   if i = 0 then Exit;
 
   isDaemon := (flags and 1) <> 0;

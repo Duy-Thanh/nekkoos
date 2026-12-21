@@ -4,7 +4,7 @@ default rel
 
 global Hv_ReadMsr, Hv_WriteMsr, Hv_Cpuid, Hv_ReadCr0, Hv_ReadCr3, Hv_ReadCr4, Hv_WriteCr0, Hv_WriteCr4
 global Hv_Sgdt, Hv_Sidt, Hv_ReadSel, Hv_Lar, Hv_Lsl, Hv_Rdtsc, Hv_Halt, Hv_Xsetbv, Hv_Wbinvd
-global Hv_SpinTry, Hv_Pause
+global Hv_SpinTry, Hv_Pause, Hv_AtomicInc
 global HvEntry, Hv_EntryRsp
 extern HvMain
 global Hv_In8, Hv_Out8, Hv_Out16, Hv_Mmio32R, Hv_Mmio32W, Hv_SpinAcquire, Hv_SpinRelease
@@ -53,6 +53,11 @@ Hv_SpinTry:
     ret
 Hv_Pause:
     pause
+    ret
+Hv_AtomicInc:               ; (QWord* p): *p += 1 nguyên tử (lock xadd = rào bộ nhớ đầy đủ); trả giá trị mới
+    mov eax, 1
+    lock xadd [rdi], rax
+    add rax, 1
     ret
 Hv_SpinRelease:
     mov dword [rdi], 0
