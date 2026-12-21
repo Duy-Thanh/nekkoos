@@ -57,6 +57,20 @@ procedure Vmm_Walk(pml4Phys, va: QWord; out e4, e3, e2, e1: QWord);
   only printed (the owning thread id). }
 function Vmm_AuditSpace(pml4Phys: QWord; who: Cardinal): Cardinal;
 
+{ --- Giao diện cho mm_arch (R2): mọi hàm trả lỗi tường minh, không im lặng --- }
+const
+  VMM_OK = 0;
+  VMM_E_NOMEM = -1;
+  VMM_E_RANGE = -2;     { địa chỉ/khung sai, hoặc đường đi gặp trang lớn / entry dùng chung với kernel }
+{ Cấp gốc mới: chép các entry cấp cao nhất của kernel. }
+function  Vmm_NewRoot(var root: QWord): Integer;
+{ Đặt (hoặc thay) lá 4 KiB. flags = bit PTE đầy đủ (kể cả NX). newTables = số bảng trung gian vừa cấp (kể cả khi lỗi). }
+function  Vmm_SetLeaf(root, va, phys, flags: QWord; var newTables: Cardinal): Integer;
+function  Vmm_GetLeaf(root, va: QWord; var phys, flags: QWord): Boolean;
+{ Giải phóng mọi bảng trung gian của nửa user rồi cả gốc; KHÔNG đụng khung lá. }
+procedure Vmm_FreeUserTables(root: QWord);
+function  Vmm_CountUserLeaves(root: QWord): QWord;
+
 function  Vmm_GetPml4: Pointer;
 function  Vmm_ReadCr3: QWord;
 procedure Vmm_LoadPml4(pml4: Pointer);
@@ -542,6 +556,166 @@ begin
   Pmm_FreePage(Pointer(pml4));
 
   Spinlock_ReleaseSafe_Pas(@Vmm_Lock, irq);
+end;
+
+
+{ ---- R2: giao diện cho mm_arch ---- }
+const
+  USER_VA_TOP = QWord(1) shl 47;
+
+function Vmm_NewRoot(var root: QWord): Integer;
+var r: Pointer; i: Integer;
+begin
+  root := 0;
+  r := Pmm_AllocatePage;
+  if r = nil then begin Vmm_NewRoot := VMM_E_NOMEM; Exit; end;
+  for i := 0 to 511 do PQWord(r)[i] := Vmm_Pml4[i];
+  root := QWord(r);
+  Vmm_NewRoot := VMM_OK;
+end;
+
+{ Entry cấp 4 mà user không được đụng: trùng entry của kernel (bảng dùng chung). }
+function SharedWithKernel(rootArr: PQWord; i4: QWord): Boolean;
+begin
+  SharedWithKernel := ((rootArr[i4] and ENTRY_PRESENT) <> 0) and (rootArr[i4] = Vmm_Pml4[i4]);
+end;
+
+function Vmm_SetLeaf(root, va, phys, flags: QWord; var newTables: Cardinal): Integer;
+var
+  irq: Byte;
+  r4: PQWord;
+  i4, i3, i2, i1: QWord;
+  e: QWord;
+  t3, t2, t1: PQWord;
+  nt: Pointer;
+  res: Integer;
+begin
+  newTables := 0;
+  Vmm_SetLeaf := VMM_E_RANGE;
+  if (root = 0) or (root >= PhysLimit) or (root = Vmm_Pml4Phys) or ((root and $FFF) <> 0) then Exit;
+  if ((va and $FFF) <> 0) or (va >= USER_VA_TOP) then Exit;       { chặn trước khi tách chỉ số: mỗi tầng chỉ lấy 9 bit }
+  if ((phys and $FFF) <> 0) or ((phys and not PHYS_ADDR_MASK) <> 0) then Exit;
+  if (flags and ENTRY_PRESENT) = 0 then Exit;
+  r4 := PQWord(root);
+  i4 := (va shr 39) and $1FF; i3 := (va shr 30) and $1FF; i2 := (va shr 21) and $1FF; i1 := (va shr 12) and $1FF;
+  res := VMM_E_RANGE;
+  irq := Spinlock_AcquireSafe_Pas(@Vmm_Lock);
+  repeat
+    if SharedWithKernel(r4, i4) then Break;
+    if (r4[i4] and ENTRY_PRESENT) = 0 then begin
+      nt := AllocateTable; if nt = nil then begin res := VMM_E_NOMEM; Break; end;
+      Inc(newTables); r4[i4] := QWord(nt) or ENTRY_TABLE;
+    end;
+    t3 := PQWord(EntryToPtr(r4[i4])); if t3 = nil then Break;
+    e := t3[i3];
+    if (e and ENTRY_PRESENT) = 0 then begin
+      nt := AllocateTable; if nt = nil then begin res := VMM_E_NOMEM; Break; end;
+      Inc(newTables); t3[i3] := QWord(nt) or ENTRY_TABLE; e := t3[i3];
+    end;
+    if (e and ENTRY_HUGE) <> 0 then Break;                         { trang 1 GiB: không phải con trỏ bảng }
+    t2 := PQWord(EntryToPtr(e)); if t2 = nil then Break;
+    e := t2[i2];
+    if (e and ENTRY_PRESENT) = 0 then begin
+      nt := AllocateTable; if nt = nil then begin res := VMM_E_NOMEM; Break; end;
+      Inc(newTables); t2[i2] := QWord(nt) or ENTRY_TABLE; e := t2[i2];
+    end;
+    if (e and ENTRY_HUGE) <> 0 then Break;                         { trang 2 MiB: ví dụ ánh xạ danh tính }
+    t1 := PQWord(EntryToPtr(e)); if t1 = nil then Break;
+    t1[i1] := phys or flags or ENTRY_PRESENT;
+    if root = (Vmm_ReadCr3 and PHYS_ADDR_MASK) then Vmm_FlushTlb(Pointer(va));
+    res := VMM_OK;
+  until True;
+  Spinlock_ReleaseSafe_Pas(@Vmm_Lock, irq);
+  Vmm_SetLeaf := res;
+end;
+
+function Vmm_GetLeaf(root, va: QWord; var phys, flags: QWord): Boolean;
+var
+  irq: Byte;
+  r4, t: PQWord;
+  e: QWord;
+begin
+  Vmm_GetLeaf := False;
+  if (root = 0) or (root >= PhysLimit) or (va >= USER_VA_TOP) then Exit;
+  r4 := PQWord(root);
+  irq := Spinlock_AcquireSafe_Pas(@Vmm_Lock);
+  repeat
+    e := r4[(va shr 39) and $1FF];
+    if ((e and ENTRY_PRESENT) = 0) or (e = Vmm_Pml4[(va shr 39) and $1FF]) then Break;
+    t := PQWord(EntryToPtr(e)); if t = nil then Break;
+    e := t[(va shr 30) and $1FF];
+    if ((e and ENTRY_PRESENT) = 0) or ((e and ENTRY_HUGE) <> 0) then Break;
+    t := PQWord(EntryToPtr(e)); if t = nil then Break;
+    e := t[(va shr 21) and $1FF];
+    if ((e and ENTRY_PRESENT) = 0) or ((e and ENTRY_HUGE) <> 0) then Break;
+    t := PQWord(EntryToPtr(e)); if t = nil then Break;
+    e := t[(va shr 12) and $1FF];
+    if (e and ENTRY_PRESENT) = 0 then Break;
+    phys := e and PHYS_ADDR_MASK; flags := e and (not PHYS_ADDR_MASK);
+    Vmm_GetLeaf := True;
+  until True;
+  Spinlock_ReleaseSafe_Pas(@Vmm_Lock, irq);
+end;
+
+procedure Vmm_FreeUserTables(root: QWord);
+var
+  irq: Byte;
+  r4, t3, t2: PQWord;
+  i4, i3, i2: Integer;
+  e: QWord;
+begin
+  if (root = 0) or (root >= PhysLimit) or (root = Vmm_Pml4Phys) then Exit;
+  r4 := PQWord(root);
+  irq := Spinlock_AcquireSafe_Pas(@Vmm_Lock);
+  for i4 := 0 to 255 do begin
+    if ((r4[i4] and ENTRY_PRESENT) = 0) or SharedWithKernel(r4, i4) then Continue;
+    t3 := PQWord(EntryToPtr(r4[i4])); if t3 = nil then Continue;
+    for i3 := 0 to 511 do begin
+      e := t3[i3];
+      if ((e and ENTRY_PRESENT) = 0) or ((e and ENTRY_HUGE) <> 0) then Continue;
+      t2 := PQWord(EntryToPtr(e)); if t2 = nil then Continue;
+      for i2 := 0 to 511 do begin
+        e := t2[i2];
+        if ((e and ENTRY_PRESENT) = 0) or ((e and ENTRY_HUGE) <> 0) then Continue;
+        if EntryToPtr(e) <> nil then Pmm_FreePage(EntryToPtr(e));
+      end;
+      Pmm_FreePage(Pointer(t2));
+    end;
+    Pmm_FreePage(Pointer(t3));
+  end;
+  Pmm_FreePage(Pointer(r4));
+  Spinlock_ReleaseSafe_Pas(@Vmm_Lock, irq);
+end;
+
+function Vmm_CountUserLeaves(root: QWord): QWord;
+var
+  irq: Byte;
+  r4, t3, t2, t1: PQWord;
+  i4, i3, i2, i1: Integer;
+  e, n: QWord;
+begin
+  n := 0;
+  if (root <> 0) and (root < PhysLimit) and (root <> Vmm_Pml4Phys) then begin
+    r4 := PQWord(root);
+    irq := Spinlock_AcquireSafe_Pas(@Vmm_Lock);
+    for i4 := 0 to 255 do begin
+      if ((r4[i4] and ENTRY_PRESENT) = 0) or SharedWithKernel(r4, i4) then Continue;
+      t3 := PQWord(EntryToPtr(r4[i4])); if t3 = nil then Continue;
+      for i3 := 0 to 511 do begin
+        e := t3[i3];
+        if ((e and ENTRY_PRESENT) = 0) or ((e and ENTRY_HUGE) <> 0) then Continue;
+        t2 := PQWord(EntryToPtr(e)); if t2 = nil then Continue;
+        for i2 := 0 to 511 do begin
+          e := t2[i2];
+          if ((e and ENTRY_PRESENT) = 0) or ((e and ENTRY_HUGE) <> 0) then Continue;
+          t1 := PQWord(EntryToPtr(e)); if t1 = nil then Continue;
+          for i1 := 0 to 511 do if (t1[i1] and ENTRY_PRESENT) <> 0 then Inc(n);
+        end;
+      end;
+    end;
+    Spinlock_ReleaseSafe_Pas(@Vmm_Lock, irq);
+  end;
+  Vmm_CountUserLeaves := n;
 end;
 
 procedure Vmm_Walk(pml4Phys, va: QWord; out e4, e3, e2, e1: QWord);

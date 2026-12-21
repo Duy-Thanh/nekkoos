@@ -26,8 +26,8 @@ const
   VMA_CODE = 0; VMA_RODATA = 1; VMA_DATA = 2; VMA_STACK = 3; VMA_HEAP = 4;
   VMA_SHARED = 5; VMA_MMIO = 6; VMA_DMA = 7; VMA_GUARD = 8;
 
-  SP_MAX_VMAS = 256;
-  SP_MAX_CALL_PAGES = 4096;
+  SP_MAX_VMAS = 512;
+  SP_MAX_CALL_PAGES = 16384;
   SP_MAX_COPY = 65536;
 
 { Kiểm tràn duy nhất: [va, va+len) nằm trong vùng user, không quấn vòng. }
@@ -39,19 +39,39 @@ function  Space_Create(owner: Cardinal; limit: QWord; var sp: Pointer): Integer;
 function  Space_Destroy(sp: Pointer): Integer;
 function  Space_MapAnon(sp: Pointer; hint, pages: QWord; kind: Byte; tag: Cardinal; var va: QWord): Integer;
 function  Space_MapPhys(sp: Pointer; hint, phys, pages: QWord; kind: Byte; var va: QWord): Integer;
-function  Space_MapShared(sp, src: Pointer; srcVa, pages: QWord; var va: QWord): Integer;
+function  Space_MapShared(sp, src: Pointer; srcVa, pages, hint: QWord; var va: QWord): Integer;
 function  Space_MapFixed(sp: Pointer; va, pages: QWord; kind: Byte; frames: PQWord): Integer;
 function  Space_Unmap(sp: Pointer; va, pages: QWord): Integer;
+{ Như Space_Unmap; freed = số khung đã trả về mm_frame (khung mượn như MMIO không tính). }
+function  Space_UnmapEx(sp: Pointer; va, pages: QWord; var freed: QWord): Integer;
 function  Space_Protect(sp: Pointer; va, pages: QWord; kind: Byte): Integer;
 function  Space_CopyFromUser(sp: Pointer; dst: Pointer; src, len: QWord): Integer;
 function  Space_CopyToUser(sp: Pointer; dst: QWord; src: Pointer; len: QWord): Integer;
+{ [va, va+len) đọc (hoặc ghi) được trọn vẹn? SP_OK, SP_E_RANGE hoặc SP_E_FAULT. Không chép gì. }
+function  Space_Accessible(sp: Pointer; va, len: QWord; write: Boolean): Integer;
 function  Space_UserStringLen(sp: Pointer; src, maxLen: QWord; var len: QWord): Integer;
+{ Nạp ảnh chương trình: ánh xạ `pages` trang từ va (căn trang) với quyền theo kind (CODE/RODATA/DATA), khung zero,
+  rồi chép dataLen byte từ data vào va+skip. Tất cả hoặc không gì cả; việc chép xong trước khi tiến trình chạy. }
+function  Space_MapImage(sp: Pointer; va, pages: QWord; kind: Byte; skip: QWord; data: PByte; dataLen: QWord): Integer;
+{ Cầu nối trong lúc bộ nhớ chuyển dần sang mm_space: thread vẫn giữ gốc bảng trang (root) làm tay cầm. }
+function  Space_Root(sp: Pointer): QWord;
+function  Space_FromRoot(root: QWord): Pointer;       { nil nếu gốc này không do mm_space tạo }
+{ Bỏ phần quản lý (header, sổ đăng ký) nhưng KHÔNG đụng bảng trang và khung lá: người gọi huỷ gốc bằng đường cũ. }
+function  Space_Release(sp: Pointer): Integer;
 function  Space_Activate(sp: Pointer): Integer;
 procedure Space_Deactivate(sp: Pointer);
 function  Space_Resolve(sp: Pointer; va: QWord; var phys: QWord; var kind: Byte): Integer;
 function  Space_FramesUsed(sp: Pointer): QWord;
 function  Space_VmaCount(sp: Pointer): Cardinal;
 function  Space_CheckInvariants(sp: Pointer): Cardinal;
+{ Chế độ gỡ lỗi (SPACE_DEBUG): sau mỗi thao tác bộ nhớ của tiến trình, kiểm bất biến S1-S8 của không gian đó và
+  in `SPACE INVARIANT: ...` ra serial nếu có vi phạm (không dừng máy). Space_Violations cộng dồn. Mặc định BẬT. }
+procedure Space_SetDebug(on: Boolean);
+function  Space_DebugOn: Boolean;
+procedure Space_DebugCheck(sp: Pointer; what: PChar);
+function  Space_Violations: QWord;
+{ Tự kiểm khi boot trên bảng trang thật: 0 = đạt, khác 0 = số hiệu bước hỏng. Không để lại khung nào. }
+function  Space_SelfTest: Integer;
 
 implementation
 
@@ -59,9 +79,10 @@ uses mm_platform, mm_frame, mm_arch;
 
 const
   MAGIC = $5350414D;
-  HDR_PAGES = 2;
+  HDR_PAGES = 4;       { 256 byte header + 512 VMA x 24 byte = 12544 byte }
   VMA_OFF = 256;
   ST_ALIVE = 1; ST_DYING = 2;
+  REG_MAX = 512;
   SRC_ANON = 0;     { khung mới, zero }
   SRC_ADOPT = 1;    { mảng khung do người gọi cấp, Space nhận sở hữu }
   SRC_CONTIG = 2;   { khung liên tiếp do người gọi cấp, Space nhận sở hữu (DMA) }
@@ -74,9 +95,30 @@ type
   PHdr = ^THdr;
   THdr = record
     Magic, State, Lock, NV: Cardinal;
-    Root, SelfPhys, Limit, DataPages, CoreMask: QWord;
+    Root, SelfPhys, Limit, DataPages, CoreMask, TablePages: QWord;
     Owner: Cardinal;
   end;
+
+var
+  Reg: array[0..REG_MAX - 1] of PHdr;
+  RegLock: Cardinal = 0;
+
+function RegAdd(h: PHdr): Boolean;
+var i: Integer;
+begin
+  Result := False;
+  MmPlat_Lock(RegLock);
+  for i := 0 to REG_MAX - 1 do if Reg[i] = nil then begin Reg[i] := h; Result := True; Break; end;
+  MmPlat_Unlock(RegLock);
+end;
+
+procedure RegRemove(h: PHdr);
+var i: Integer;
+begin
+  MmPlat_Lock(RegLock);
+  for i := 0 to REG_MAX - 1 do if Reg[i] = h then Reg[i] := nil;
+  MmPlat_Unlock(RegLock);
+end;
 
 function V(h: PHdr; i: Integer): PVma;
 begin Result := PVma(PByte(h) + VMA_OFF + QWord(i) * SizeOf(TVma)); end;
@@ -117,7 +159,15 @@ begin
 end;
 
 function Used(h: PHdr): QWord;
-begin Result := h^.DataPages + HDR_PAGES + MmArch_TableFrames(h^.Root); end;
+begin Result := h^.DataPages + HDR_PAGES + 1 + h^.TablePages; end;   { 1 = khung gốc }
+
+procedure FreeHdr(f: QWord);
+var i: Integer;
+begin for i := 0 to HDR_PAGES - 1 do MmFrame_Free(f + QWord(i) * 4096); end;
+
+procedure CopyBytes(dst, src: PByte; n: QWord);
+var i: QWord;
+begin i := 0; while i < n do begin dst[i] := src[i]; Inc(i); end; end;
 
 function GetHdr(sp: Pointer): PHdr;
 begin
@@ -216,7 +266,7 @@ end;
 
 { Lõi chung của mọi đường map: tất cả hoặc không gì cả. src = Space nguồn (SRC_REF). }
 function MapCore(h: PHdr; va, pages: QWord; kind: Byte; tag: Cardinal; mode: Integer; arr: PQWord; base: QWord; src: PHdr): Integer;
-var i, f: QWord; perm: Cardinal; r: Integer; x: TVma; own, drop: Boolean; mk: Byte; sperm: Cardinal;
+var i, f: QWord; perm: Cardinal; r: Integer; nt: Cardinal; x: TVma; own, drop: Boolean; mk: Byte; sperm: Cardinal;
 begin
   perm := SpaceKindPerm(kind);
   own := (mode <> SRC_BORROW) and (kind <> VMA_GUARD);
@@ -239,7 +289,9 @@ begin
           end;
         end;
       end;
-      r := MmArch_SetLeaf(h^.Root, va + i * 4096, f, perm);
+      nt := 0;
+      r := MmArch_SetLeaf(h^.Root, va + i * 4096, f, perm, nt);
+      h^.TablePages := h^.TablePages + nt;
       if r <> ARCH_OK then begin
         if drop then MmFrame_Free(f);
         UndoPages(h, va, i, own, drop);
@@ -267,13 +319,17 @@ begin
   f := MmFrame_Alloc(HDR_PAGES, MMF_ZERO or MMF_KERNEL, MMK_KERNEL, owner);
   if f = 0 then begin Result := SP_E_NOMEM; Exit; end;
   r := MmArch_NewRoot(owner, root);
-  if r <> ARCH_OK then begin MmFrame_Free(f); MmFrame_Free(f + 4096); Result := SP_E_NOMEM; Exit; end;
+  if r <> ARCH_OK then begin FreeHdr(f); Result := SP_E_NOMEM; Exit; end;
   h := PHdr(MmArch_FrameVirt(f));
   h^.Magic := MAGIC; h^.State := ST_ALIVE; h^.Lock := 0; h^.NV := 0;
-  h^.Root := root; h^.SelfPhys := f; h^.Limit := limit; h^.DataPages := 0; h^.CoreMask := 0; h^.Owner := owner;
+  h^.Root := root; h^.SelfPhys := f; h^.Limit := limit; h^.DataPages := 0; h^.CoreMask := 0; h^.TablePages := 0; h^.Owner := owner;
   if Used(h) > limit then begin
-    h^.Magic := 0; MmArch_FreeRoot(root); MmFrame_Free(f); MmFrame_Free(f + 4096);
+    h^.Magic := 0; MmArch_FreeRoot(root); FreeHdr(f);
     Result := SP_E_LIMIT; Exit;
+  end;
+  if not RegAdd(h) then begin
+    h^.Magic := 0; MmArch_FreeRoot(root); FreeHdr(f);
+    Result := SP_E_NOMEM; Exit;
   end;
   sp := h; Result := SP_OK;
 end;
@@ -297,9 +353,10 @@ begin
     end;
   end;
   MmArch_FreeRoot(h^.Root);
+  RegRemove(h);
   f := h^.SelfPhys; h^.Magic := 0;
   MmPlat_Unlock(h^.Lock);
-  MmFrame_Free(f); MmFrame_Free(f + 4096);
+  FreeHdr(f);
   Result := SP_OK;
 end;
 
@@ -372,7 +429,7 @@ const
   M_SHAREABLE = (1 shl VMA_DATA) or (1 shl VMA_STACK) or (1 shl VMA_HEAP) or (1 shl VMA_SHARED) or (1 shl VMA_DMA);
   M_ALL_BUT_GUARD = $FF;     { kinds 0..7 }
 
-function Space_MapShared(sp, src: Pointer; srcVa, pages: QWord; var va: QWord): Integer;
+function Space_MapShared(sp, src: Pointer; srcVa, pages, hint: QWord; var va: QWord): Integer;
 var h, s: PHdr; at: QWord; r: Integer; a, b: PHdr;
 begin
   va := 0;
@@ -386,11 +443,67 @@ begin
   else if h^.NV >= SP_MAX_VMAS then r := SP_E_LIMIT
   else if not Covered(s, srcVa, pages shl 12, M_SHAREABLE) then r := SP_E_FAULT
   else begin
-    r := Place(h, 0, pages shl 12, at);
+    r := Place(h, hint, pages shl 12, at);
     if r = SP_OK then begin r := MapCore(h, at, pages, VMA_SHARED, 0, SRC_REF, nil, srcVa, s); if r = SP_OK then va := at; end;
   end;
   if b <> nil then MmPlat_Unlock(b^.Lock); MmPlat_Unlock(a^.Lock);
   Result := r;
+end;
+
+function Space_MapImage(sp: Pointer; va, pages: QWord; kind: Byte; skip: QWord; data: PByte; dataLen: QWord): Integer;
+var h: PHdr; r: Integer; p, ph, off, n, done: QWord; perm: Cardinal;
+begin
+  if (kind <> VMA_CODE) and (kind <> VMA_RODATA) and (kind <> VMA_DATA) then begin Result := SP_E_KIND; Exit; end;
+  if not SpacePagesOk(va, pages) then begin Result := SP_E_RANGE; Exit; end;
+  if (skip > (pages shl 12)) or (dataLen > (pages shl 12) - skip) or ((dataLen > 0) and (data = nil)) then begin Result := SP_E_RANGE; Exit; end;
+  r := Enter(sp, h); if r <> SP_OK then begin Result := r; Exit; end;
+  if h^.NV >= SP_MAX_VMAS then r := SP_E_LIMIT
+  else if not RangeFree(h, va, pages shl 12) then r := SP_E_OVERLAP
+  else begin
+    r := MapCore(h, va, pages, kind, 0, SRC_ANON, nil, 0, nil);
+    if r = SP_OK then begin
+      done := 0;
+      while done < dataLen do begin
+        p := (va + skip + done) and not QWord(4095); off := (va + skip + done) - p;
+        if not MmArch_GetLeaf(h^.Root, p, ph, perm) then begin r := SP_E_FAULT; Break; end;   { không thể xảy ra: vừa map }
+        n := 4096 - off; if n > dataLen - done then n := dataLen - done;
+        CopyBytes(PByte(MmArch_FrameVirt(ph)) + off, data + done, n);
+        done := done + n;
+      end;
+    end;
+  end;
+  MmPlat_Unlock(h^.Lock);
+  Result := r;
+end;
+
+function Space_Root(sp: Pointer): QWord;
+var h: PHdr;
+begin
+  h := GetHdr(sp);
+  if h = nil then Result := 0 else Result := h^.Root;
+end;
+
+function Space_FromRoot(root: QWord): Pointer;
+var i: Integer;
+begin
+  Result := nil;
+  MmPlat_Lock(RegLock);
+  for i := 0 to REG_MAX - 1 do if (Reg[i] <> nil) and (Reg[i]^.Root = root) then begin Result := Reg[i]; Break; end;
+  MmPlat_Unlock(RegLock);
+end;
+
+function Space_Release(sp: Pointer): Integer;
+var h: PHdr; f: QWord;
+begin
+  h := GetHdr(sp);
+  if h = nil then begin Result := SP_E_BADSPACE; Exit; end;
+  MmPlat_Lock(h^.Lock);
+  if h^.CoreMask <> 0 then begin MmPlat_Unlock(h^.Lock); Result := SP_E_BUSY; Exit; end;
+  RegRemove(h);
+  f := h^.SelfPhys; h^.Magic := 0;
+  MmPlat_Unlock(h^.Lock);
+  FreeHdr(f);
+  Result := SP_OK;
 end;
 
 function Space_MapFixed(sp: Pointer; va, pages: QWord; kind: Byte; frames: PQWord): Integer;
@@ -408,9 +521,10 @@ begin
   Result := r;
 end;
 
-function Space_Unmap(sp: Pointer; va, pages: QWord): Integer;
+function Space_UnmapEx(sp: Pointer; va, pages: QWord; var freed: QWord): Integer;
 var h: PHdr; r: Integer; e, n, p, j: QWord; i: Integer; x: PVma;
 begin
+  freed := 0;
   if not SpacePagesOk(va, pages) then begin Result := SP_E_RANGE; Exit; end;
   r := Enter(sp, h); if r <> SP_OK then begin Result := r; Exit; end;
   e := va + pages * 4096;
@@ -427,7 +541,7 @@ begin
         while j < n do begin
           p := MmArch_ClearLeaf(h^.Root, x^.Lo + j * 4096);
           MmArch_FlushLocal(x^.Lo + j * 4096);
-          if x^.Owned <> 0 then begin Dec(h^.DataPages); if p <> 0 then MmFrame_Free(p); end;
+          if x^.Owned <> 0 then begin Dec(h^.DataPages); if p <> 0 then begin MmFrame_Free(p); Inc(freed); end; end;
           Inc(j);
         end;
       end;
@@ -439,8 +553,12 @@ begin
   Result := r;
 end;
 
+function Space_Unmap(sp: Pointer; va, pages: QWord): Integer;
+var freed: QWord;
+begin Result := Space_UnmapEx(sp, va, pages, freed); end;
+
 function Space_Protect(sp: Pointer; va, pages: QWord; kind: Byte): Integer;
-var h: PHdr; r: Integer; e, j, n, ph: QWord; i, need: Integer; x: PVma; np, op: Cardinal; ok: Boolean;
+var h: PHdr; r: Integer; nt: Cardinal; e, j, n, ph: QWord; i, need: Integer; x: PVma; np, op: Cardinal; ok: Boolean;
 begin
   if (kind > VMA_GUARD) then begin Result := SP_E_KIND; Exit; end;
   if not SpacePagesOk(va, pages) then begin Result := SP_E_RANGE; Exit; end;
@@ -470,20 +588,20 @@ begin
           n := (x^.Hi - x^.Lo) shr 12; j := 0;
           while j < n do begin
             if MmArch_GetLeaf(h^.Root, x^.Lo + j * 4096, ph, op) and (op <> np) then begin
-              if MmArch_SetLeaf(h^.Root, x^.Lo + j * 4096, ph, np) <> ARCH_OK then begin r := SP_E_NOMEM; Break; end;
+              if MmArch_SetLeaf(h^.Root, x^.Lo + j * 4096, ph, np, nt) <> ARCH_OK then begin r := SP_E_NOMEM; Break; end;
               MmArch_FlushLocal(x^.Lo + j * 4096);
             end;
             Inc(j);
           end;
           if r <> SP_OK then begin
             { hoàn lại các trang trước j trong VMA này và mọi VMA trước đó }
-            while j > 0 do begin Dec(j); if MmArch_GetLeaf(h^.Root, x^.Lo + j * 4096, ph, op) then MmArch_SetLeaf(h^.Root, x^.Lo + j * 4096, ph, SpaceKindPerm(x^.Kind)); end;
+            while j > 0 do begin Dec(j); if MmArch_GetLeaf(h^.Root, x^.Lo + j * 4096, ph, op) then MmArch_SetLeaf(h^.Root, x^.Lo + j * 4096, ph, SpaceKindPerm(x^.Kind), nt); end;
             while i > LowerBound(h, va) do begin
               Dec(i); x := V(h, i);
               if x^.Kind = VMA_GUARD then Continue;
               n := (x^.Hi - x^.Lo) shr 12; j := 0;
               while j < n do begin
-                if MmArch_GetLeaf(h^.Root, x^.Lo + j * 4096, ph, op) then MmArch_SetLeaf(h^.Root, x^.Lo + j * 4096, ph, SpaceKindPerm(x^.Kind));
+                if MmArch_GetLeaf(h^.Root, x^.Lo + j * 4096, ph, op) then MmArch_SetLeaf(h^.Root, x^.Lo + j * 4096, ph, SpaceKindPerm(x^.Kind), nt);
                 Inc(j);
               end;
             end;
@@ -535,9 +653,24 @@ begin
     p := (uva + done) and not QWord(4095); off := (uva + done) - p;
     PageAccess(h, p, write, ph);
     n := 4096 - off; if n > len - done then n := len - done;
-    if write then Move(buf[done], (PByte(MmArch_FrameVirt(ph)) + off)^, n)
-    else Move((PByte(MmArch_FrameVirt(ph)) + off)^, buf[done], n);
+    if write then CopyBytes(PByte(MmArch_FrameVirt(ph)) + off, @buf[done], n)
+    else CopyBytes(@buf[done], PByte(MmArch_FrameVirt(ph)) + off, n);
     done := done + n;
+  end;
+  MmPlat_Unlock(h^.Lock);
+  Result := SP_OK;
+end;
+
+function Space_Accessible(sp: Pointer; va, len: QWord; write: Boolean): Integer;
+var h: PHdr; r: Integer; p, ph: QWord;
+begin
+  if len = 0 then begin Result := SP_OK; Exit; end;
+  if not SpaceRangeOk(va, len) then begin Result := SP_E_RANGE; Exit; end;
+  r := Enter(sp, h); if r <> SP_OK then begin Result := r; Exit; end;
+  p := va and not QWord(4095);
+  while p < va + len do begin
+    if not PageAccess(h, p, write, ph) then begin MmPlat_Unlock(h^.Lock); Result := SP_E_FAULT; Exit; end;
+    p := p + 4096;
   end;
   MmPlat_Unlock(h^.Lock);
   Result := SP_OK;
@@ -667,6 +800,62 @@ begin
   if Used(h) > h^.Limit then Inc(bad);
   MmPlat_Unlock(h^.Lock);
   Result := bad;
+end;
+
+var
+  DebugOn: Boolean = True;
+  Violations: QWord = 0;
+
+procedure Space_SetDebug(on: Boolean); begin DebugOn := on; end;
+function Space_DebugOn: Boolean; begin Result := DebugOn; end;
+function Space_Violations: QWord; begin Result := Violations; end;
+
+procedure Space_DebugCheck(sp: Pointer; what: PChar);
+var bad: Cardinal; h: PHdr;
+begin
+  if (not DebugOn) or (sp = nil) then Exit;
+  bad := Space_CheckInvariants(sp);
+  if bad = 0 then Exit;
+  Violations := Violations + bad;
+  h := PHdr(sp);
+  MmPlat_Log('SPACE INVARIANT: ');
+  MmPlat_LogHex(bad);
+  MmPlat_Log(' violation(s) after ');
+  MmPlat_Log(what);
+  MmPlat_Log(' (owner ');
+  MmPlat_LogHex(h^.Owner);
+  MmPlat_Log(', root ');
+  MmPlat_LogHex(h^.Root);
+  MmPlat_Log(')'#13#10);
+end;
+
+function Space_SelfTest: Integer;
+var sp: Pointer; va, va2, len: QWord; f0: QWord; buf: array[0..15] of Byte; i: Integer; r: Integer;
+begin
+  f0 := MmFrame_FreeCount;
+  if Space_Create(0, 64, sp) <> SP_OK then begin Result := 1; Exit; end;
+  Result := 0;
+  repeat
+    if Space_MapAnon(sp, 0, 4, VMA_DATA, 0, va) <> SP_OK then begin Result := 2; Break; end;
+    if va <> MmArch_UserBottom then begin Result := 3; Break; end;
+    for i := 0 to 15 do buf[i] := i + 1;
+    if Space_CopyToUser(sp, va + 4090, @buf, 16) <> SP_OK then begin Result := 4; Break; end;   { vắt qua ranh giới trang }
+    for i := 0 to 15 do buf[i] := 0;
+    if Space_CopyFromUser(sp, @buf, va + 4090, 16) <> SP_OK then begin Result := 5; Break; end;
+    for i := 0 to 15 do if buf[i] <> i + 1 then Result := 6;
+    if Result <> 0 then Break;
+    if Space_MapAnon(sp, va + 4 * 4096, 1, VMA_GUARD, 0, va2) <> SP_OK then begin Result := 7; Break; end;
+    if Space_CopyFromUser(sp, @buf, va + 4 * 4096, 4) <> SP_E_FAULT then begin Result := 8; Break; end;
+    if Space_MapAnon(sp, 0, 1, VMA_CODE, 0, va2) <> SP_OK then begin Result := 9; Break; end;
+    if Space_CopyToUser(sp, va2, @buf, 4) <> SP_E_FAULT then begin Result := 10; Break; end;   { CODE không ghi được }
+    if Space_Protect(sp, va2, 1, VMA_DATA) <> SP_E_KIND then begin Result := 11; Break; end;    { W^X: không đổi CODE thành DATA }
+    if Space_Unmap(sp, va + 4096, 2) <> SP_OK then begin Result := 12; Break; end;
+    if Space_CopyFromUser(sp, @buf, va + 4096, 4) <> SP_E_FAULT then begin Result := 13; Break; end;
+    if Space_CheckInvariants(sp) <> 0 then begin Result := 14; Break; end;
+  until True;
+  r := Space_Destroy(sp);
+  if (Result = 0) and (r <> SP_OK) then Result := 15;
+  if (Result = 0) and (MmFrame_FreeCount <> f0) then Result := 16;    { rò khung }
 end;
 
 end.

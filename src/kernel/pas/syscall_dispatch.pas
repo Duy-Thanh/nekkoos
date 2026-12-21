@@ -35,26 +35,13 @@ implementation
 
 uses arch_interface, console, kstring, libc, pmm, scheduler, ipc, ipc_kernel,
   kstate, syscall_security, syscall_impl, syscall_core, arch_hal,
-  proc_syscalls, caps;
+  proc_syscalls, caps, uvm;
 
 const
   PRIVILEGED_DEAD = QWord($DEAD);
 
 var
   SyscallRet: QWord;
-
-{ A pointer a ring-3 caller handed us must lie in user space and be mapped
-  present+user in its own address space. }
-function UserPtrOk(ptr: QWord): Boolean;
-var
-  tid: Integer;
-begin
-  UserPtrOk := False;
-  if ptr < $1000 then Exit;
-  tid := Sched_GetCurrentThreadId;
-  if (tid < 0) or (tid >= Sched_GetThreadCount) then Exit;
-  UserPtrOk := Hal_IsUserPageMapped(Sched_GetThreadAddrSpaceRaw(tid), ptr);
-end;
 
 { Bytes of ProcessInfo as the user-space struct lays it out (packed, 55 bytes):
     0 ID u32 | 4 UID u32 | 8 GID u32 | 12 Active | 13 IsJailed | 14 IsPhantomDead
@@ -155,7 +142,9 @@ var
   switchedRsp: QWord;
   irq: Boolean;
   receiverId, msgType, targetId: Cardinal;
-  outMsg: PByte;
+  msgBuf: array[0..2] of QWord;      { 24-byte Message, 8-aligned }
+  infoBuf: array[0..7] of QWord;     { ProcessInfo (55 bytes) }
+  nameBuf: array[0..64] of Word;
   rType, rSender: Cardinal;
   rPayload: QWord;
   outPtr: QWord;
@@ -244,7 +233,7 @@ begin
     { 1: print a user string }
     1:
       begin
-        if (Ctx_GetArg(ctx, 1) = 0) or (not UserPtrOk(Ctx_GetArg(ctx, 1))) then
+        if Ctx_GetArg(ctx, 1) < $1000 then
           Ctx_SetRet(ctx, 0)
         else
           Ctx_SetRet(ctx, Disp_Print(id, PWord(Ctx_GetArg(ctx, 1))));
@@ -279,19 +268,20 @@ begin
     { 8: non-blocking receive into a user Message }
     8:
       begin
-        if (Ctx_GetArg(ctx, 1) = 0) or (not IsUserRange(Ctx_GetArg(ctx, 1), 24, True)) then
+        { Check the buffer before taking a message off the queue: a bad pointer must not eat one. }
+        if (Ctx_GetArg(ctx, 1) = 0) or
+           (not Uvm_UserRangeOk(Sched_GetThreadAddrSpaceRaw(id), Ctx_GetArg(ctx, 1), 24, True)) then
           Ctx_SetRet(ctx, 0)
         else
         begin
-          outMsg := PByte(Ctx_GetArg(ctx, 1));
           rType := 0; rSender := 0; rPayload := 0;
           if IpcK_ReceiveForRaw(Cardinal(id), rType, rSender, rPayload) then
           begin
-            PCardinal(outMsg + 0)^ := rType;
-            PCardinal(outMsg + 4)^ := rSender;
-            PCardinal(outMsg + 8)^ := Cardinal(id);
-            PQWord(outMsg + 16)^ := rPayload;
-            Ctx_SetRet(ctx, 1);
+            PCardinal(PByte(@msgBuf[0]) + 0)^ := rType;
+            PCardinal(PByte(@msgBuf[0]) + 4)^ := rSender;
+            PCardinal(PByte(@msgBuf[0]) + 8)^ := Cardinal(id);
+            msgBuf[2] := rPayload;
+            Ctx_SetRet(ctx, QWord(Ord(Uvm_CopyOut(Sched_GetThreadAddrSpaceRaw(id), Ctx_GetArg(ctx, 1), @msgBuf[0], 24))));
           end
           else
             Ctx_SetRet(ctx, 0);
@@ -303,14 +293,15 @@ begin
       begin
         targetId := Cardinal(Ctx_GetArg(ctx, 1));
         outPtr := Ctx_GetArg(ctx, 2);
-        if (not IsUserRange(outPtr, 55, True)) or (targetId >= Cardinal(Sched_GetThreadCount)) then
+        if (not Uvm_UserRangeOk(Sched_GetThreadAddrSpaceRaw(id), outPtr, 55, True)) or
+           (targetId >= Cardinal(Sched_GetThreadCount)) then
           Ctx_SetRet(ctx, 0)
         else
         begin
           irq := Sched_AcquireSchedLockSafe;
-          FillProcessInfo(PByte(outPtr), targetId, ((caps and CAP_PROCINFO) <> 0) or (targetId = Cardinal(id)));
+          FillProcessInfo(PByte(@infoBuf[0]), targetId, ((caps and CAP_PROCINFO) <> 0) or (targetId = Cardinal(id)));
           Sched_ReleaseSchedLockSafe(irq);
-          Ctx_SetRet(ctx, 1);
+          Ctx_SetRet(ctx, QWord(Ord(Uvm_CopyOut(Sched_GetThreadAddrSpaceRaw(id), outPtr, @infoBuf[0], 55))));
         end;
       end;
 
@@ -435,11 +426,11 @@ begin
     14:
       begin
         { Names are at most 16 bytes; 64 characters is generous. }
-        if not IsUserString(Ctx_GetArg(ctx, 1), 64) then
+        if not Uvm_CopyWString(Sched_GetThreadAddrSpaceRaw(id), @nameBuf[0], Ctx_GetArg(ctx, 1), 64) then
           Ctx_SetRet(ctx, QWord(-1))
         else
         begin
-          targetName := PWord(Ctx_GetArg(ctx, 1));
+          targetName := @nameBuf[0];
           foundId := -1;
           irq := Sched_AcquireSchedLockSafe;
           for i := 1 to Sched_GetThreadCount - 1 do
@@ -458,19 +449,13 @@ begin
     50: Disp_MapFramebuffer(id, (caps and CAP_FRAMEBUFFER) <> 0, ctx);
 
     { 51: framebuffer geometry }
-    51: Ctx_SetRet(ctx, Disp_FramebufferDims(PQWord(Ctx_GetArg(ctx, 1)),
-          PQWord(Ctx_GetArg(ctx, 2)), PQWord(Ctx_GetArg(ctx, 3))));
+    51: Ctx_SetRet(ctx, Disp_FramebufferDims(Sched_GetThreadAddrSpaceRaw(id),
+          Ctx_GetArg(ctx, 1), Ctx_GetArg(ctx, 2), Ctx_GetArg(ctx, 3)));
 
     { 52: redirect terminal output }
-    52:
-      if (caps and CAP_FRAMEBUFFER) = 0 then
-      begin
-        Sched_SetThreadPhantomDead(id, 1);
-        Ctx_SetRet(ctx, 0);
-      end
-      else
-        Ctx_SetRet(ctx, Disp_RedirectFramebuffer(Ctx_GetArg(ctx, 1), Cardinal(Ctx_GetArg(ctx, 2)),
-          Cardinal(Ctx_GetArg(ctx, 3)), Cardinal(Ctx_GetArg(ctx, 4)), True));
+    { Retired: it made the kernel keep a user pointer for ever, which user memory must never allow.
+      No program used it (the console server replaced it). }
+    52: Ctx_SetRet(ctx, 0);
 
     { 88: kernel builtin shell }
     { 108-111: what a shell needs from the kernel (proc_syscalls.pas) }

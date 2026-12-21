@@ -125,7 +125,7 @@ begin
       else Check((r = SP_E_FAULT) or (r = SP_E_KIND), 'protect refused r=' + IntToStr(r));
     end else if o < 72 then begin                         { MapShared s <- 1-s }
       idx := Rnd(128); n := 1 + Rnd(4);
-      r := Space_MapShared(Sp[s], Sp[1 - s], PA(idx), n, va);
+      r := Space_MapShared(Sp[s], Sp[1 - s], PA(idx), n, 0, va);
       if Covered(1 - s, idx, n, True) then begin
         Check(r = SP_OK, 'mapshared ok r=' + IntToStr(r));
         if r = SP_OK then begin
@@ -188,8 +188,8 @@ begin
   Check(not SpacePagesOk(B0, SP_MAX_CALL_PAGES + 1), 'too many pages');
   Check(not SpacePagesOk(B0, QWord(1) shl 60), 'pages shl overflow');
   Check(not SpacePagesOk(B0 + 1, 1), 'unaligned');
-  Check(SpacePagesOk(top - 4096 * 4096, 4096), 'max call at top');
-  Check(not SpacePagesOk(top - 4096 * 4095, 4096), 'max call over top');
+  Check(SpacePagesOk(top - QWord(SP_MAX_CALL_PAGES) * 4096, SP_MAX_CALL_PAGES), 'max call at top');
+  Check(not SpacePagesOk(top - QWord(SP_MAX_CALL_PAGES - 1) * 4096, SP_MAX_CALL_PAGES), 'max call over top');
 end;
 
 procedure TestEdgeAndErrors;
@@ -343,6 +343,78 @@ begin
   Check(MmFrame_FreeCount = free0, 'leak');
 end;
 
+procedure TestImage;
+var s: Pointer; va, ph: QWord; free0: QWord; buf: array[0..9999] of Byte; chk: array[0..9999] of Byte; i: Integer; k: Byte; root: QWord;
+begin
+  Setup; free0 := MmFrame_FreeCount;
+  Check(Space_Create(1, 100000, s) = SP_OK, 'create');
+  root := Space_Root(s);
+  Check(Space_FromRoot(root) = s, 'lookup by root');
+  Check(Space_FromRoot(root + 4096) = nil, 'lookup miss');
+  for i := 0 to 9999 do buf[i] := (i * 7) and 255;
+  { đoạn bắt đầu giữa trang, vắt qua 3 trang }
+  Check(Space_MapImage(s, B0, 3, VMA_CODE, 100, @buf, 9999) = SP_OK, 'image code');
+  Check(Space_CopyFromUser(s, @chk, B0 + 100, 9999) = SP_OK, 'read back image');
+  Check(CompareByte(buf, chk, 9999) = 0, 'image bytes');
+  Check(Space_CopyFromUser(s, @chk, B0, 100) = SP_OK, 'head of page');
+  for i := 0 to 99 do if chk[i] <> 0 then Check(False, 'bytes before skip are zero');
+  Check(Space_CopyToUser(s, B0, @buf, 4) = SP_E_FAULT, 'code stays read-only');
+  Check(Space_MapImage(s, B0, 1, VMA_DATA, 0, @buf, 10) = SP_E_OVERLAP, 'image overlap');
+  Check(Space_MapImage(s, B0 + 65536, 1, VMA_DATA, 0, @buf, 4097) = SP_E_RANGE, 'data longer than pages');
+  Check(Space_MapImage(s, B0 + 65536, 1, VMA_DATA, 4000, @buf, 200) = SP_E_RANGE, 'skip+len beyond pages');
+  Check(Space_MapImage(s, B0 + 65536, 1, VMA_STACK, 0, @buf, 1) = SP_E_KIND, 'image kind');
+  Check(Space_MapImage(s, B0 + 65536, 1, VMA_DATA, 0, @buf, 0) = SP_OK, 'empty image page (bss)');
+  Check(Space_CheckInvariants(s) = 0, 'invariants');
+  { Release: bỏ header, gốc và lá còn nguyên để đường cũ huỷ }
+  Check(Space_Release(s) = SP_OK, 'release');
+  Check(Space_FromRoot(root) = nil, 'deregistered');
+  Check(Space_Release(s) = SP_E_BADSPACE, 'double release');
+  Check(Space_Root(s) = 0, 'root of released');
+  MmArch_FreeRoot(root);
+end;
+
+procedure TestSharedHint;
+var a, b: Pointer; va, vb, freed: QWord; free0: QWord; x: Byte; y: Byte;
+begin
+  Setup; free0 := MmFrame_FreeCount;
+  Check(Space_Create(1, 100000, a) = SP_OK, 'create a');
+  Check(Space_Create(2, 100000, b) = SP_OK, 'create b');
+  Check(Space_MapAnon(a, B0, 3, VMA_HEAP, 0, va) = SP_OK, 'a heap');
+  x := 77; Check(Space_CopyToUser(a, B0 + 4096, @x, 1) = SP_OK, 'write a');
+  Check(Space_MapShared(b, a, B0, 3, PA(100), vb) = SP_OK, 'shared at hint');
+  Check(vb = PA(100), 'hint honoured');
+  Check(Space_MapShared(b, a, B0, 3, PA(101), vb) = SP_E_OVERLAP, 'hint overlap');
+  Check(Space_MapShared(b, a, B0, 3, PA(100) + 1, vb) = SP_E_RANGE, 'hint unaligned');
+  Check((Space_CopyFromUser(b, @y, PA(101), 1) = SP_OK) and (y = 77), 'b sees a''s write');
+  Check((Space_UnmapEx(a, B0, 3, freed) = SP_OK) and (freed = 3), 'unmapex counts');
+  Check((Space_CopyFromUser(b, @y, PA(101), 1) = SP_OK) and (y = 77), 'b keeps frames after a unmaps');
+  Check(Space_CheckInvariants(a) = 0, 'inv a'); Check(Space_CheckInvariants(b) = 0, 'inv b');
+  Check(Space_Destroy(a) = SP_OK, 'destroy a'); Check(Space_Destroy(b) = SP_OK, 'destroy b');
+  Check(MmFrame_FreeCount = free0, 'shared leak');
+end;
+
+procedure TestDebugHook;
+var s: Pointer; va: QWord; v0: QWord; stray: QWord;
+begin
+  Setup;
+  Check(Space_Create(1, 100000, s) = SP_OK, 'create');
+  Check(Space_MapAnon(s, B0, 2, VMA_DATA, 0, va) = SP_OK, 'map');
+  v0 := Space_Violations;
+  Space_DebugCheck(s, 'clean');
+  Check(Space_Violations = v0, 'clean space reports nothing');
+  { một lá bị gỡ sau lưng mm_space: VMA còn, bảng trang mất }
+  stray := MmArch_ClearLeaf(Space_Root(s), B0);
+  Check(stray <> 0, 'cleared a leaf behind the back');
+  Space_DebugCheck(s, 'corrupted');
+  Check(Space_Violations > v0, 'hook counts the violation');
+  Check(Space_CheckInvariants(s) <> 0, 'invariants see it');
+  Space_SetDebug(False);
+  v0 := Space_Violations; Space_DebugCheck(s, 'off');
+  Check(Space_Violations = v0, 'hook silent when switched off');
+  Space_SetDebug(True);
+  Writeln;
+end;
+
 procedure TestActivate;
 var s: Pointer;
 begin
@@ -359,6 +431,6 @@ end;
 
 begin
   Randomize; RandSeed := 20261220;
-  TestRange; TestEdgeAndErrors; TestDma; TestFailures; TestCapacity; TestActivate; TestRandom;
+  TestRange; TestEdgeAndErrors; TestDma; TestFailures; TestCapacity; TestActivate; TestImage; TestSharedHint; TestDebugHook; TestRandom;
   if fails = 0 then WriteLn('mm_space_test: all passed') else begin WriteLn('mm_space_test: ', fails, ' failures'); Halt(1); end;
 end.

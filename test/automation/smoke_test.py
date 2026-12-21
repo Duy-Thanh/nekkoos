@@ -146,6 +146,7 @@ LOG_ERROR_SIGNATURES = [
     (r"overrun|segmentation fault", "memory fault"),
     (r"transfer aborted|vanish", "aborted transfer"),
     (r"\[WARN\]", "warning"),
+    (r"SPACE INVARIANT", "address-space invariant violated"),
 ]
 
 

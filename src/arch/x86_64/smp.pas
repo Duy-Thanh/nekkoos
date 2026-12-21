@@ -38,7 +38,7 @@ function Smp_GetCoreCountAwake: Cardinal;
 implementation
 
 uses arch_interface, io, kstring, libc, pmm, console, terminal, serial, vmm,
-  apic, gdt, scheduler, heap, boot_bundle, spinlock;
+  apic, gdt, scheduler, kheap, boot_bundle, spinlock;
 
 procedure GetIdtr(p: Pointer); cdecl; external name 'Arch_GetIDTR';
 
@@ -314,7 +314,7 @@ begin
   pml4Mailbox^ := QWord(Vmm_GetPml4);
   entryMailbox^ := QWord(@ApEntryPoint);
 
-  Heap_Free(payload);
+  Kheap_Release(payload);
 
   SharedIdtr := Pmm_AllocatePage;
   if SharedIdtr = nil then

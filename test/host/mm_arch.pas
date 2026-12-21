@@ -8,11 +8,10 @@ const
   PERM_R = 1; PERM_W = 2; PERM_X = 4; PERM_U = 8;
 function  MmArch_NewRoot(owner: Cardinal; var root: QWord): Integer;
 procedure MmArch_FreeRoot(root: QWord);
-function  MmArch_SetLeaf(root, va, phys: QWord; perm: Cardinal): Integer;   { thay lá nếu đã có; không đụng khung cũ }
+function  MmArch_SetLeaf(root, va, phys: QWord; perm: Cardinal; var newTables: Cardinal): Integer;   { thay lá nếu đã có; không đụng khung cũ }
 function  MmArch_ClearLeaf(root, va: QWord): QWord;                         { trả khung cũ hoặc 0 }
 function  MmArch_GetLeaf(root, va: QWord; var phys: QWord; var perm: Cardinal): Boolean;
 function  MmArch_LeafCount(root: QWord): QWord;
-function  MmArch_TableFrames(root: QWord): QWord;                           { gồm khung gốc }
 procedure MmArch_Activate(root: QWord);
 procedure MmArch_FlushLocal(va: QWord);
 function  MmArch_UserBottom: QWord;
@@ -62,9 +61,10 @@ begin
   for i := 0 to r^.N - 1 do if r^.Va[i] = va then begin Result := i; Exit; end;
   Result := -1;
 end;
-function MmArch_SetLeaf(root, va, phys: QWord; perm: Cardinal): Integer;
+function MmArch_SetLeaf(root, va, phys: QWord; perm: Cardinal; var newTables: Cardinal): Integer;
 var r: PRoot; i, t: Integer; f: QWord;
 begin
+  newTables := 0;
   r := Find(root);
   if (r = nil) or (va and 4095 <> 0) or (phys and 4095 <> 0) or (va < MmArch_UserBottom) or (va >= MmArch_UserTop) then begin Result := ARCH_E_RANGE; Exit; end;
   if ((perm and PERM_W) <> 0) and ((perm and PERM_X) <> 0) then begin Result := ARCH_E_PERM; Exit; end;
@@ -82,7 +82,7 @@ begin
     if r^.NT >= MAXT then begin Result := ARCH_E_NOMEM; Exit; end;
     f := MmFrame_Alloc(1, MMF_ZERO or MMF_KERNEL, MMK_PAGETABLE, r^.Owner);
     if f = 0 then begin Result := ARCH_E_NOMEM; Exit; end;
-    r^.TVa[r^.NT] := va shr 21; r^.TFr[r^.NT] := f; Inc(r^.NT);
+    r^.TVa[r^.NT] := va shr 21; r^.TFr[r^.NT] := f; Inc(r^.NT); newTables := 1;
   end;
   r^.Va[r^.N] := va; r^.Ph[r^.N] := phys; r^.Pm[r^.N] := perm; Inc(r^.N);
   Result := ARCH_OK;
@@ -105,9 +105,6 @@ end;
 function MmArch_LeafCount(root: QWord): QWord;
 var r: PRoot;
 begin r := Find(root); if r = nil then Result := 0 else Result := r^.N; end;
-function MmArch_TableFrames(root: QWord): QWord;
-var r: PRoot;
-begin r := Find(root); if r = nil then Result := 0 else Result := 1 + r^.NT; end;
 procedure MmArch_Activate(root: QWord); begin MmArchActive := root; end;
 procedure MmArch_FlushLocal(va: QWord); begin end;
 function MmArch_UserBottom: QWord; begin Result := $10000; end;

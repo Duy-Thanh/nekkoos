@@ -29,14 +29,13 @@ interface
 { The functions below return a status code, NOT an RSP. }
 function Disp_HardwareReport(hwType: Cardinal; payload: QWord; isKing: Boolean): QWord;
 function Disp_MapFramebuffer(threadId: Integer; isKing: Boolean; ctx: PQWord): QWord;
-function Disp_FramebufferDims(ptrWidth, ptrHeight, ptrScanLine: PQWord): QWord;
-function Disp_RedirectFramebuffer(newFb: QWord; w, h, sl: Cardinal; isKing: Boolean): QWord;
+function Disp_FramebufferDims(space, ptrWidth, ptrHeight, ptrScanLine: QWord): QWord;
 procedure Disp_GrantPortAccess(port: Word; threadId: Integer; isKing: Boolean);
 
 implementation
 
 uses syscall_core, arch_interface, console, gdt, ipc_kernel, kstate,
-  pmm, scheduler, syscall_security, terminal, vmm, apic, arch_hal;
+  pmm, scheduler, syscall_security, terminal, vmm, apic, arch_hal, uvm;
 
 const
   PHYS_MASK = QWord($000FFFFFFFFFF000);
@@ -115,8 +114,12 @@ begin
     Exit;
   end;
 
-  for p := 0 to numPages - 1 do
-    Vmm_MapPageIn(fbPhys + p * PAGE, vAddr + p * PAGE, HAL_MAP_USER_RW, Pointer(currentPml4));
+  if not Uvm_MapDevice(currentPml4, vAddr, fbPhys, numPages) then
+  begin
+    Sched_ReleaseSchedLockSafe(irq);
+    Ctx_SetRet(ctx, 0);
+    Exit;
+  end;
 
   Sched_SetThreadHeapBase(threadId, Sched_GetThreadHeapBase(threadId) + numPages * PAGE + PAGE);
   Sched_SetThreadVirtPages(threadId, Sched_GetThreadVirtPages(threadId) + Cardinal(numPages));
@@ -126,23 +129,14 @@ begin
   Disp_MapFramebuffer := 1;
 end;
 
-function Disp_FramebufferDims(ptrWidth, ptrHeight, ptrScanLine: PQWord): QWord;
+function Disp_FramebufferDims(space, ptrWidth, ptrHeight, ptrScanLine: QWord): QWord;
+var v: QWord;
 begin
-  if (ptrWidth <> nil) and IsUserRange(QWord(ptrWidth), 8, True) then ptrWidth^ := Con_GetWidth;
-  if (ptrHeight <> nil) and IsUserRange(QWord(ptrHeight), 8, True) then ptrHeight^ := Con_GetHeight;
-  if (ptrScanLine <> nil) and IsUserRange(QWord(ptrScanLine), 8, True) then ptrScanLine^ := Con_GetScanLine;
+  { Each answer is written through the copy path; a bad pointer just skips that one. }
+  if ptrWidth <> 0 then begin v := Con_GetWidth; Uvm_CopyOut(space, ptrWidth, @v, 8); end;
+  if ptrHeight <> 0 then begin v := Con_GetHeight; Uvm_CopyOut(space, ptrHeight, @v, 8); end;
+  if ptrScanLine <> 0 then begin v := Con_GetScanLine; Uvm_CopyOut(space, ptrScanLine, @v, 8); end;
   Disp_FramebufferDims := 1;
-end;
-
-function Disp_RedirectFramebuffer(newFb: QWord; w, h, sl: Cardinal; isKing: Boolean): QWord;
-begin
-  Disp_RedirectFramebuffer := 0;
-  if not isKing then Exit;
-  if IsUserRange(newFb, QWord(sl) * h * 4, False) then
-  begin
-    Con_RedirectOutput(PCardinal(Pointer(newFb)), w, h, sl);
-    Disp_RedirectFramebuffer := 1;
-  end;
 end;
 
 { ── I/O ports, IDs, memory ───────────────────────────────────────────────── }
